@@ -1,0 +1,58 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+.envrc
+.netrc
+.pypirc
+secrets/
+credentials/
+credentials.json
+service-account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local data and experiments
+/_archive/
+/downloads/
+/processed/
+/results/
+.gradio/
+
+# Python and environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+ENV/
+.conda/
+
+# Models and their caches
+.cache/
+.huggingface/
+.ollama/
+.torch/
+models/
+weights/
+checkpoints/
+*.safetensors
+*.gguf
+*.onnx
+*.pt
+*.pth
+*.ckpt
+*.bin
+
+# OS and logs
+.DS_Store
+.AppleDouble
+._*
+*.log
+*.log.*
+logs/
