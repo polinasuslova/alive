@@ -9,14 +9,38 @@ from dotenv import load_dotenv
 
 API_URL = "https://cloud-api.yandex.net/v1/disk"
 ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+LOCAL_RESULTS_DIR = ENV_FILE.parent / "results"
+
+
+def _safe_user_id(user_id: str | int) -> str:
+    value = str(user_id)
+    safe = "".join(char for char in value if char.isalnum() or char in "_- ")
+    return safe.strip() or "legacy"
+
+
+def _token() -> str | None:
+    load_dotenv(ENV_FILE)
+    return os.environ.get("YANDEX_DISK_TOKEN") or None
 
 
 def _auth_headers() -> dict[str, str]:
-    load_dotenv(ENV_FILE)
-    token = os.environ.get("YANDEX_DISK_TOKEN")
+    token = _token()
     if not token:
         raise RuntimeError("Укажите YANDEX_DISK_TOKEN в окружении или в .env.")
     return {"Authorization": f"OAuth {token}"}
+
+
+def _save_locally(data: dict, remote_path: str, user_id: str | int) -> str:
+    """Temporary test fallback until Yandex Disk credentials are configured."""
+    # TODO: remove this fallback after YANDEX_DISK_TOKEN is configured.
+    user_dir = LOCAL_RESULTS_DIR / _safe_user_id(user_id)
+    user_dir.mkdir(parents=True, exist_ok=True)
+    local_path = user_dir / Path(remote_path).name
+    local_path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return str(local_path)
 
 
 def ensure_folder(folder_path: str) -> None:
@@ -52,8 +76,16 @@ def ensure_folder(folder_path: str) -> None:
 def upload_json_to_yandex(
     data: dict,
     remote_path: str,
+    *,
+    user_id: str | int = "legacy",
 ) -> str:
+    # TODO: remove local test mode and require Yandex Disk in production.
+    if not _token():
+        print("YANDEX_DISK_TOKEN не задан — сохраняем результат локально")
+        return _save_locally(data, remote_path, user_id)
+
     ensure_folder("app:/saves")
+    ensure_folder(f"app:/saves/{_safe_user_id(user_id)}")
 
     response = requests.get(
         f"{API_URL}/resources/upload",
@@ -108,8 +140,12 @@ def download_json_from_yandex(remote_path: str) -> dict:
     return file_response.json()
 
 
-def load_all_saves() -> list[dict]:
-    folder = "app:/saves"
+def load_all_saves(user_id: str | int = "legacy") -> list[dict]:
+    # TODO: remove local test mode after Yandex Disk is configured.
+    if not _token():
+        return _load_local_saves(user_id)
+
+    folder = f"app:/saves/{_safe_user_id(user_id)}"
     saves = []
     limit = 100
     offset = 0
@@ -125,6 +161,11 @@ def load_all_saves() -> list[dict]:
             },
             timeout=30,
         )
+
+        # A new user's personal folder does not exist until the first save.
+        if response.status_code == 404:
+            return []
+
         response.raise_for_status()
 
         items = response.json().get(
@@ -153,6 +194,26 @@ def load_all_saves() -> list[dict]:
             break
 
         offset += len(items)
+
+    return saves
+
+
+def _load_local_saves(user_id: str | int = "legacy") -> list[dict]:
+    user_dir = LOCAL_RESULTS_DIR / _safe_user_id(user_id)
+    if not user_dir.exists():
+        return []
+
+    saves = []
+
+    for path in sorted(user_dir.glob("*.json")):
+        try:
+            save = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            print(f"Не удалось прочитать локальную сохранёнку {path}: {error}")
+            continue
+
+        save["_save_id"] = path.stem
+        saves.append(save)
 
     return saves
 

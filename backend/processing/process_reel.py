@@ -2,6 +2,7 @@
 import json
 import math
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -40,7 +41,7 @@ class InvalidAnalysisJSONError(Exception):
 
 
 def run_command(command):
-    subprocess.run(command, check=True)
+    subprocess.run(command, check=True, timeout=120)
 
 
 def unique_strings(values):
@@ -121,6 +122,7 @@ def get_duration(video_path):
             str(video_path),
         ],
         text=True,
+        timeout=30,
     )
 
     duration = float(result.strip())
@@ -155,7 +157,11 @@ def transcribe_audio(video_path, temp_dir):
         str(audio_path),
     ])
 
-    import mlx_whisper
+    try:
+        import mlx_whisper
+    except ImportError:
+        print("MLX Whisper не установлен — продолжаем без транскрипции")
+        return ""
 
     result = mlx_whisper.transcribe(
         str(audio_path),
@@ -230,27 +236,9 @@ OCR может содержать ошибки распознавания.
   Если значимых объектов нет, верни пустой массив [].
 
 - key_details: важные факты и инструкции
-- suggested_action: конкретное действие, которое
-  пользователь может совершить на основе видео.
-
-  Определяй действие исходя из основной идеи ролика,
-  даже если автор не формулирует его явно.
-
-  Примеры:
-  - Подборка ресторанов → посетить одно из заведений.
-  - Рецепт → приготовить блюдо.
-  - Подборка книг → прочитать одну из книг.
-  - Обзор товара → рассмотреть товар для покупки.
-  - Идея путешествия → посетить предложенное место.
-
-  Если видео содержит несколько идей, сформулируй
-  одно обобщающее действие.
-
-  Не придумывай конкретные условия или факты,
-  которых нет в видео.
-
-  Используй null только в исключительных случаях,
-  когда видео не содержит никакой применимой идеи.
+- suggested_action: всегда null. Не объясняй, чем видео
+  полезно, что пользователю стоит сделать или где это
+  применить. Alive только описывает содержание ролика.
 - search_text: связное текстовое описание
   для последующего семантического поиска
 
@@ -280,8 +268,7 @@ OCR может содержать ошибки распознавания.
 
 - Напиши 2–3 естественных предложения.
 - Объясни основную идею видео.
-- Опиши, в каких ситуациях сохранёнка
-  может быть полезна пользователю.
+- Описывай только то, что показано или сказано в ролике.
 - Сохраняй важные характеристики,
   влияющие на выбор: место, время,
   бюджет, условия и другие ограничения,
@@ -291,15 +278,14 @@ OCR может содержать ошибки распознавания.
 - Не повторяй title и summary дословно.
 - Не добавляй информацию, которой нет
   в видео, и не придумывай характеристики.
-- Не используй общие фразы вроде
-  «полезное и интересное видео».
+- Не оценивай ролик и не объясняй его пользу.
 - Пиши связным естественным русским языком.
 - Пиши от третьего лица в описательном стиле.
 - Не обращайся к пользователю напрямую.
 - Не используй повелительное наклонение
   («сохраните», «попробуйте», «посетите»).
-- Описывай содержание видео и ситуации,
-  в которых эта идея может пригодиться.
+- Описывай содержание видео без обращения к пользователю
+  и без рекомендаций, что ему делать дальше.
 
 
 Ответ должен быть компактным и информативным:
@@ -311,8 +297,7 @@ OCR может содержать ошибки распознавания.
 - mentioned_items: максимум 15 уникальных
   значимых объектов.
 - key_details: максимум 8 коротких пунктов.
-- suggested_action: одно конкретное действие.
-  Используй null, только если действие определить нельзя.
+- suggested_action: null.
 - search_text: 2–3 естественных предложения.
 
 Правила формирования списков:
@@ -465,7 +450,7 @@ OCR может содержать ошибки распознавания.
     return analysis
 
 
-def process_reel(url):
+def process_reel(url, *, user_id="legacy"):
     with tempfile.TemporaryDirectory() as directory:
         temp_dir = Path(directory)
 
@@ -524,14 +509,81 @@ def process_reel(url):
         reel_id = metadata["id"] or "reel"
         reel_id = re.sub(r"[^a-zA-Z0-9_-]", "_", reel_id)
 
-        remote_path = f"app:/saves/{reel_id}.json"
+        remote_path = f"app:/saves/{user_id}/{reel_id}.json"
 
         print("6. Загружаем JSON на Яндекс Диск...")
-        upload_json_to_yandex(result, remote_path)
+        upload_json_to_yandex(result, remote_path, user_id=user_id)
 
     print("7. Временные файлы удалены")
     print(f"Результат сохранён на Яндекс Диск: {remote_path}")
 
+    return result
+
+
+def process_uploaded_video(video_path, *, file_id, caption="", user_id="legacy"):
+    """Analyze a video downloaded from Telegram and save its metadata.
+
+    Telegram keeps the actual media, so the resulting save stores the file_id
+    and can be sent back by the bot without uploading the video to Yandex Disk.
+    """
+    source_path = Path(video_path)
+    if not source_path.exists():
+        raise FileNotFoundError(f"Видео не найдено: {source_path}")
+
+    with tempfile.TemporaryDirectory() as directory:
+        temp_dir = Path(directory)
+        local_video = temp_dir / f"upload{source_path.suffix.lower() or '.mp4'}"
+        shutil.copy2(source_path, local_video)
+
+        print("1. Получаем длительность видео...")
+        duration = get_duration(local_video)
+
+        print("2. Извлекаем кадры...")
+        frames, timestamps, screen_text = extract_frames_adaptive(
+            local_video, temp_dir, duration
+        )
+
+        print("3. Распознаём речь...")
+        transcript = transcribe_audio(local_video, temp_dir)
+
+        print("4. Анализируем через Qwen...")
+        start_time = time.perf_counter()
+        metadata = {
+            "id": f"telegram_{file_id}",
+            "url": f"telegram://{file_id}",
+            "title": None,
+            "description": caption,
+            "uploader": "Telegram",
+        }
+        analysis = analyze_reel(
+            frames, timestamps, metadata, transcript, screen_text
+        )
+        qwen_time = time.perf_counter() - start_time
+
+        analysis_data = analysis.model_dump()
+        analysis_data["embedding"] = {
+            "model": MODEL_NAME,
+            "vector": make_embedding(analysis_data["search_text"]),
+        }
+
+        result = {
+            "url": metadata["url"],
+            "telegram_file_id": file_id,
+            "original_title": None,
+            "description": caption,
+            "uploader": "Telegram",
+            "duration_seconds": duration,
+            "transcript": transcript,
+            "frame_timestamps": timestamps,
+            "analysis": analysis_data,
+            "qwen_time_seconds": round(qwen_time, 2),
+        }
+
+        remote_path = f"app:/saves/{user_id}/telegram_{file_id}.json"
+        print("5. Загружаем JSON на Яндекс Диск...")
+        upload_json_to_yandex(result, remote_path, user_id=user_id)
+
+    print("6. Временные файлы удалены")
     return result
 
 

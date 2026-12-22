@@ -303,10 +303,10 @@ def rerank_candidates(
     return results
 
 
-def load_search_data():
-    print("Загружаем сохранёнки с Яндекс Диска...")
+def load_search_data(user_id="legacy"):
+    print(f"Загружаем сохранёнки пользователя {user_id}...")
 
-    saves = load_all_saves()
+    saves = load_all_saves(user_id)
     indexed_saves, matrix = build_index(saves)
 
     print(f"Всего загружено: {len(saves)}")

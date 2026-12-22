@@ -16,12 +16,17 @@ MIN_FRAME_GAP = 0.8
 
 
 def read_ocr(image):
-    data = pytesseract.image_to_data(
-        cv2.cvtColor(image, cv2.COLOR_BGR2RGB),
-        lang="rus+eng",
-        config="--psm 11",
-        output_type=pytesseract.Output.DICT,
-    )
+    try:
+        data = pytesseract.image_to_data(
+            cv2.cvtColor(image, cv2.COLOR_BGR2RGB),
+            lang="rus+eng",
+            config="--psm 11",
+            output_type=pytesseract.Output.DICT,
+        )
+    except pytesseract.TesseractNotFoundError:
+        # OCR is an enhancement. The video can still be analyzed from
+        # frames, metadata and audio when Tesseract is not installed.
+        return ""
 
     words = [
         word.strip()
@@ -79,6 +84,7 @@ def extract_frames_adaptive(
             str(preview_dir / "preview_%05d.jpg"),
         ],
         check=True,
+        timeout=120,
     )
 
     preview_files = sorted(
@@ -236,6 +242,7 @@ def extract_frames_adaptive(
                 str(output_path),
             ],
             check=True,
+            timeout=30,
         )
 
         frames.append(output_path)
