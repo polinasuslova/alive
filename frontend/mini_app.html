@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Alive</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root { --bg:#f7f7fb; --card:#fff; --text:#171721; --muted:#777789; --accent:#6d5dfc; }
+    * { box-sizing:border-box; } body { margin:0; padding:18px 16px 30px; background:var(--bg); color:var(--text); font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    main { max-width:560px; margin:auto; } h1 { margin:8px 0 2px; font-size:30px; } .subtitle { color:var(--muted); margin:0 0 22px; }
+    .tabs { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:14px; } button,.file-label { border:0; border-radius:14px; padding:13px 15px; font:inherit; font-weight:650; cursor:pointer; }
+    .tab { background:#e9e7ff; color:#5143c5; } .tab.active { background:var(--accent); color:#fff; } .panel,.result { background:var(--card); border-radius:18px; padding:16px; box-shadow:0 5px 20px #20204a0d; }
+    .panel { display:grid; gap:12px; } textarea,input[type=url] { width:100%; border:1px solid #e1e1ea; border-radius:13px; padding:13px; font:inherit; background:#fff; } textarea { min-height:92px; resize:vertical; }
+    input[type=file] { display:none; } .file-label { display:block; text-align:center; background:#f0efff; color:#5549c9; } .primary { background:var(--accent); color:#fff; }
+    .hint,#status { color:var(--muted); font-size:14px; } #status { margin-top:14px; } #results { display:grid; gap:12px; margin-top:16px; } .result h3 { margin:0 0 5px; } .result p { margin:0; }
+    .result a { display:inline-block; margin-top:10px; color:var(--accent); font-weight:650; } .hidden { display:none; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Alive ✨</h1><p class="subtitle">Сохраняй идеи и находи нужное по смыслу.</p>
+  <div class="tabs"><button class="tab active" data-tab="save">Добавить видео</button><button class="tab" data-tab="search">Найти видео</button></div>
+  <section id="save" class="panel">
+    <label class="file-label">🎬 Выбрать видео <input id="video" type="file" accept="video/*"></label>
+    <div class="hint" id="file-name">Или вставь ссылку на Instagram Reels</div><input id="url" type="url" placeholder="https://www.instagram.com/reel/">
+    <button class="primary" id="save-btn">Сохранить и описать</button>
+  </section>
+  <section id="search" class="panel hidden"><textarea id="query" placeholder="Чем бы заняться сегодня вечером?"></textarea><button class="primary" id="search-btn">🔎 Найти</button></section>
+  <div id="status"></div><div id="results"></div>
+</main>
+<script>
+  const tg=window.Telegram?.WebApp; tg?.ready(); tg?.expand(); const initData=tg?.initData||'';
+  const headers=()=>({'X-Telegram-Init-Data':initData}); const $=id=>document.getElementById(id); const status=text=>{$('status').textContent=text;};
+  const escapeHtml=text=>String(text).replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+  document.querySelectorAll('.tab').forEach(button=>button.onclick=()=>{document.querySelectorAll('.tab').forEach(item=>item.classList.toggle('active',item===button));$('save').classList.toggle('hidden',button.dataset.tab!=='save');$('search').classList.toggle('hidden',button.dataset.tab!=='search');$('results').innerHTML='';status('');});
+  $('video').onchange=()=>{$('file-name').textContent=$('video').files[0]?.name||'Или вставь ссылку на Instagram Reels';};
+  $('save-btn').onclick=async()=>{const file=$('video').files[0],url=$('url').value.trim();if(!file&&!url)return status('Выбери видео или вставь ссылку на Reels');const data=new FormData();if(file)data.append('video',file);if(url)data.append('url',url);status('Видео добавлено. Обрабатываю…');$('save-btn').disabled=true;try{const response=await fetch('/api/process',{method:'POST',headers:headers(),body:data}),job=await response.json();if(!response.ok)throw Error(job.error);let done=false;while(!done){await new Promise(resolve=>setTimeout(resolve,1500));const check=await fetch('/api/jobs/'+job.job_id,{headers:headers()}),result=await check.json();status(result.message||'Обрабатываю…');if(result.status==='done'){done=true;$('results').innerHTML=`<article class="result"><h3>${escapeHtml(result.result.title)}</h3><p>${escapeHtml(result.result.summary)}</p>${result.result.url?.startsWith('http')?`<a href="${result.result.url}" target="_blank">Открыть источник</a>`:''}</article>`;}else if(result.status==='error')throw Error(result.message);}}catch(error){status(error.message||'Не получилось обработать видео');}finally{$('save-btn').disabled=false;}};
+  $('search-btn').onclick=async()=>{const query=$('query').value.trim();if(!query)return status('Напиши, что хочешь найти');status('Ищу подходящие сохранёнки…');$('search-btn').disabled=true;try{const response=await fetch('/api/search',{method:'POST',headers:{...headers(),'Content-Type':'application/json'},body:JSON.stringify({query})}),data=await response.json();if(!response.ok)throw Error(data.error);$('results').innerHTML=data.results.length?data.results.map((item,index)=>`<article class="result"><h3>${index+1}. ${escapeHtml(item.title)}</h3><p>${escapeHtml(item.summary)}</p>${item.url?.startsWith('http')?`<a href="${item.url}" target="_blank">Открыть Reels</a>`:''}</article>`).join(''):'<article class="result"><p>Ничего подходящего не нашёл. Попробуй изменить запрос 🥺</p></article>';status('');}catch(error){status(error.message||'Не получилось выполнить поиск');}finally{$('search-btn').disabled=false;}};
+</script>
+</body>
+</html>
