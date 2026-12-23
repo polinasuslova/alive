@@ -27,11 +27,6 @@ _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
 
 
-def _safe_user_key(value: str) -> str:
-    value = "".join(char for char in str(value) if char.isalnum() or char in "_-")
-    return value or "web_user"
-
-
 def _telegram_user() -> dict:
     """Validate Telegram initData and return the user object."""
     init_data = request.headers.get("X-Telegram-Init-Data", "")
@@ -63,7 +58,7 @@ def _telegram_user() -> dict:
 
 
 def _user_key(user: dict) -> str:
-    return _safe_user_key(user.get("username") or user["id"])
+    return str(user["id"])
 
 
 def _set_job(job_id: str, **values) -> None:
@@ -77,16 +72,22 @@ def _run_processing(job_id: str, *, user_id: str, reel_url: str | None, upload_p
         if reel_url:
             result = process_reel(reel_url, user_id=user_id)
         else:
-            result = process_uploaded_video(upload_path, file_id=f"web_{job_id}", user_id=user_id)
+            result = process_uploaded_video(upload_path, user_id=user_id)
         analysis = result.get("analysis", {})
         _set_job(job_id, status="done", message="Готово", result={
+            "id": result["_save_id"],
             "title": analysis.get("title") or "Без названия",
             "summary": analysis.get("summary") or "",
             "url": result.get("url"),
         })
     except Exception as error:
-        app.logger.exception("Mini App processing failed")
-        _set_job(job_id, status="error", message=str(error))
+        if reel_url:
+            app.logger.exception("Mini App Reel processing failed")
+            message = str(error)
+        else:
+            app.logger.warning("Mini App video processing failed (%s)", type(error).__name__)
+            message = "Не получилось обработать видео"
+        _set_job(job_id, status="error", message=message)
     finally:
         if upload_path:
             upload_path.unlink(missing_ok=True)
@@ -125,8 +126,7 @@ def process():
         temp.close()
         upload_path = Path(temp.name)
         upload.save(upload_path)
-    _set_job(job_id, status="queued", message="Видео добавлено в очередь")
-    _set_job(job_id, user_id=_user_key(user))
+    _set_job(job_id, status="queued", message="Видео добавлено в очередь", user_id=_user_key(user))
     _executor.submit(_run_processing, job_id, user_id=_user_key(user), reel_url=reel_url or None, upload_path=upload_path)
     return jsonify({"job_id": job_id})
 
@@ -162,11 +162,16 @@ def search():
         results = rerank_candidates(query, candidates, max_results=3)
     except ValueError:
         return jsonify({"results": [], "message": "Пока нет сохранённых видео"})
-    except Exception:
-        app.logger.exception("Mini App search failed")
+    except Exception as error:
+        app.logger.warning("Mini App search failed (%s)", type(error).__name__)
         return jsonify({"error": "Не получилось выполнить поиск"}), 500
     return jsonify({"results": [
-        {"title": item.get("title") or "Без названия", "summary": item.get("summary") or "", "url": item.get("url")}
+        {
+            "id": item["id"],
+            "title": item.get("title") or "Без названия",
+            "summary": item.get("summary") or "",
+            "url": item.get("url"),
+        }
         for item in results
     ]})
 

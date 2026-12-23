@@ -1,10 +1,12 @@
-"""Minimal Telegram launcher for the Alive Mini App.
+"""Telegram entry point for Alive.
 
 Run with: python -m frontend.telegram_bot
 """
 
+import asyncio
 import logging
 import os
+import tempfile
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -16,7 +18,10 @@ from telegram import (
     Update,
     WebAppInfo,
 )
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+
+from backend.processing.process_reel import find_telegram_save, process_reel, process_uploaded_video
+from backend.storage.saves import instagram_identity
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -53,6 +58,59 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(HELP, reply_markup=mini_app_keyboard())
 
 
+async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+    user_id = update.effective_user.id
+    media = message.video or message.document
+    try:
+        existing = await asyncio.to_thread(
+            find_telegram_save, media.file_unique_id, user_id=user_id,
+        )
+        if existing and existing.get("telegram_file_id"):
+            file_id = existing["telegram_file_id"]
+            if existing.get("telegram_media_type") == "document":
+                await message.reply_document(file_id, caption="Видео уже в сохранёнках")
+            else:
+                await message.reply_video(file_id, caption="Видео уже в сохранёнках")
+            return
+
+        with tempfile.TemporaryDirectory() as directory:
+            suffix = Path(getattr(media, "file_name", None) or "video.mp4").suffix or ".mp4"
+            path = Path(directory) / f"video{suffix}"
+            status = await message.reply_text("Смотрю ролик и готовлю описание…")
+            telegram_file = await context.bot.get_file(media.file_id)
+            await telegram_file.download_to_drive(custom_path=path)
+            result = await asyncio.to_thread(
+                process_uploaded_video,
+                path,
+                user_id=user_id,
+                file_id=media.file_id,
+                file_unique_id=media.file_unique_id,
+                caption=message.caption or "",
+                media_type="video" if message.video else "document",
+            )
+        await status.edit_text(f"{result['analysis']['title']}\n{result['analysis']['summary']}"[:4096])
+    except Exception as error:
+        logger.warning("Ошибка обработки Telegram-видео (%s)", type(error).__name__)
+        await message.reply_text("Не получилось обработать видео. Попробуй ещё раз.")
+
+
+async def handle_reel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+    url = message.text.strip()
+    try:
+        instagram_identity(url)
+    except ValueError:
+        return
+    status = await message.reply_text("Смотрю ролик и готовлю описание…")
+    try:
+        result = await asyncio.to_thread(process_reel, url, user_id=update.effective_user.id)
+        await status.edit_text(f"{result['analysis']['title']}\n{result['analysis']['summary']}"[:4096])
+    except Exception as error:
+        logger.warning("Ошибка обработки Reels (%s)", type(error).__name__)
+        await status.edit_text("Не получилось обработать ролик. Проверь ссылку и попробуй ещё раз.")
+
+
 async def reset_menu_button(application: Application) -> None:
     """Leave only the inline Mini App button under the welcome message."""
     await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
@@ -73,7 +131,10 @@ def main():
     )
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", start))
-    logger.info("Alive Telegram launcher запущен")
+    private = filters.ChatType.PRIVATE
+    application.add_handler(MessageHandler(private & (filters.VIDEO | filters.Document.VIDEO), handle_video))
+    application.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, handle_reel))
+    logger.info("Alive Telegram bot запущен")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

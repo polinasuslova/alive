@@ -1,7 +1,7 @@
 
+import hashlib
 import json
 import math
-import re
 import shutil
 import subprocess
 import tempfile
@@ -14,7 +14,13 @@ from ollama import chat, ResponseError
 from pydantic import BaseModel, Field, ValidationError
 
 from backend.search.embeddings import make_embedding, MODEL_NAME
-from backend.storage.yandex_storage import upload_json_to_yandex
+from backend.storage.saves import (
+    instagram_identity,
+    load_user_save,
+    save_content,
+    telegram_identity,
+)
+from backend.storage.yandex_storage import JsonStore
 from backend.processing.adaptive_frames import extract_frames_adaptive
 
 
@@ -236,9 +242,27 @@ OCR может содержать ошибки распознавания.
   Если значимых объектов нет, верни пустой массив [].
 
 - key_details: важные факты и инструкции
-- suggested_action: всегда null. Не объясняй, чем видео
-  полезно, что пользователю стоит сделать или где это
-  применить. Alive только описывает содержание ролика.
+- suggested_action: конкретное действие, которое
+  пользователь может совершить на основе видео.
+
+  Определяй действие исходя из основной идеи ролика,
+  даже если автор не формулирует его явно.
+
+  Примеры:
+  - Подборка ресторанов → посетить одно из заведений.
+  - Рецепт → приготовить блюдо.
+  - Подборка книг → прочитать одну из книг.
+  - Обзор товара → рассмотреть товар для покупки.
+  - Идея путешествия → посетить предложенное место.
+
+  Если видео содержит несколько идей, сформулируй
+  одно обобщающее действие.
+
+  Не придумывай конкретные условия или факты,
+  которых нет в видео.
+
+  Используй null только в исключительных случаях,
+  когда видео не содержит никакой применимой идеи.
 - search_text: связное текстовое описание
   для последующего семантического поиска
 
@@ -268,7 +292,8 @@ OCR может содержать ошибки распознавания.
 
 - Напиши 2–3 естественных предложения.
 - Объясни основную идею видео.
-- Описывай только то, что показано или сказано в ролике.
+- Опиши, в каких ситуациях сохранёнка
+  может быть полезна пользователю.
 - Сохраняй важные характеристики,
   влияющие на выбор: место, время,
   бюджет, условия и другие ограничения,
@@ -278,14 +303,15 @@ OCR может содержать ошибки распознавания.
 - Не повторяй title и summary дословно.
 - Не добавляй информацию, которой нет
   в видео, и не придумывай характеристики.
-- Не оценивай ролик и не объясняй его пользу.
+- Не используй общие фразы вроде
+  «полезное и интересное видео».
 - Пиши связным естественным русским языком.
 - Пиши от третьего лица в описательном стиле.
 - Не обращайся к пользователю напрямую.
 - Не используй повелительное наклонение
   («сохраните», «попробуйте», «посетите»).
-- Описывай содержание видео без обращения к пользователю
-  и без рекомендаций, что ему делать дальше.
+- Описывай содержание видео и ситуации,
+  в которых эта идея может пригодиться.
 
 
 Ответ должен быть компактным и информативным:
@@ -297,7 +323,8 @@ OCR может содержать ошибки распознавания.
 - mentioned_items: максимум 15 уникальных
   значимых объектов.
 - key_details: максимум 8 коротких пунктов.
-- suggested_action: null.
+- suggested_action: одно конкретное действие.
+  Используй null, только если действие определить нельзя.
 - search_text: 2–3 естественных предложения.
 
 Правила формирования списков:
@@ -362,6 +389,9 @@ OCR может содержать ошибки распознавания.
                 print("Повторяем с увеличенным контекстом...")
                 continue
 
+            if metadata.get("private"):
+                raise InvalidAnalysisJSONError("Не удалось проанализировать видео.") from None
+
             output_dir = Path("results")
             output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -410,6 +440,9 @@ OCR может содержать ошибки распознавания.
                 )
                 continue
 
+            if metadata.get("private"):
+                raise InvalidAnalysisJSONError("Не удалось проанализировать видео.") from None
+
             output_dir = Path("results")
             output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -450,141 +483,82 @@ OCR может содержать ошибки распознавания.
     return analysis
 
 
+def _analyze_video(video_path, temp_dir, metadata):
+    duration = get_duration(video_path)
+    frames, timestamps, screen_text = extract_frames_adaptive(video_path, temp_dir, duration)
+    transcript = transcribe_audio(video_path, temp_dir)
+
+    start_time = time.perf_counter()
+    analysis = analyze_reel(frames, timestamps, metadata, transcript, screen_text)
+    qwen_time = time.perf_counter() - start_time
+    analysis_data = analysis.model_dump()
+    analysis_data["embedding"] = {
+        "model": MODEL_NAME,
+        "vector": make_embedding(analysis_data["search_text"]),
+    }
+
+    return {
+        "original_title": metadata["title"],
+        "description": metadata["description"],
+        "uploader": metadata["uploader"],
+        "duration_seconds": duration,
+        "transcript": transcript,
+        "frame_timestamps": timestamps,
+        "analysis": analysis_data,
+        "qwen_time_seconds": round(qwen_time, 2),
+    }
+
+
 def process_reel(url, *, user_id="legacy"):
-    with tempfile.TemporaryDirectory() as directory:
-        temp_dir = Path(directory)
+    content_id, canonical_url = instagram_identity(url)
 
-        print("1. Скачиваем Reels и получаем описание...")
-        video_path, metadata = download_reel(url, temp_dir)
+    def analyze():
+        with tempfile.TemporaryDirectory() as directory:
+            temp_dir = Path(directory)
+            video_path, metadata = download_reel(canonical_url, temp_dir)
+            return {
+                **_analyze_video(video_path, temp_dir, metadata),
+                "canonical_url": canonical_url,
+            }
 
-        duration = get_duration(video_path)
-
-        print("2. Извлекаем кадры...")
-        frames, timestamps, screen_text = extract_frames_adaptive(
-            video_path, temp_dir, duration
-        )
-
-        print(f"Извлечено кадров: {len(frames)}")
-
-        print("3. Распознаём речь...")
-        transcript = transcribe_audio(video_path, temp_dir)
-
-        print("4. Анализируем через Qwen...")
-
-        start_time = time.perf_counter()
-
-        analysis = analyze_reel(
-            frames,
-            timestamps,
-            metadata,
-            transcript,
-            screen_text,
-        )
-
-        qwen_time = time.perf_counter() - start_time
-
-        print(f"Qwen обработала Reels за {qwen_time:.2f} секунд")
-
-        analysis_data = analysis.model_dump()
-
-        print("5. Генерируем embedding...")
-
-        analysis_data["embedding"] = {
-            "model": MODEL_NAME,
-            "vector": make_embedding(analysis_data["search_text"]),
-        }
-
-        result = {
-            "url": metadata["url"],
-            "original_title": metadata["title"],
-            "description": metadata["description"],
-            "uploader": metadata["uploader"],
-            "duration_seconds": duration,
-            "transcript": transcript,
-            "frame_timestamps": timestamps,
-            "analysis": analysis_data,
-            "qwen_time_seconds": round(qwen_time, 2),
-        }
-
-        reel_id = metadata["id"] or "reel"
-        reel_id = re.sub(r"[^a-zA-Z0-9_-]", "_", reel_id)
-
-        remote_path = f"app:/saves/{user_id}/{reel_id}.json"
-
-        print("6. Загружаем JSON на Яндекс Диск...")
-        upload_json_to_yandex(result, remote_path, user_id=user_id)
-
-    print("7. Временные файлы удалены")
-    print(f"Результат сохранён на Яндекс Диск: {remote_path}")
-
-    return result
+    return save_content(
+        JsonStore.from_env(), user_id, content_id, "instagram", url.strip(), analyze,
+    )
 
 
-def process_uploaded_video(video_path, *, file_id, caption="", user_id="legacy"):
-    """Analyze a video downloaded from Telegram and save its metadata.
+def find_telegram_save(file_unique_id, *, user_id):
+    return load_user_save(JsonStore.from_env(), user_id, telegram_identity(file_unique_id))
 
-    Telegram keeps the actual media, so the resulting save stores the file_id
-    and can be sent back by the bot without uploading the video to Yandex Disk.
-    """
+
+def process_uploaded_video(
+    video_path, *, user_id, file_id=None, file_unique_id=None, caption="", media_type="video",
+):
     source_path = Path(video_path)
-    if not source_path.exists():
-        raise FileNotFoundError(f"Видео не найдено: {source_path}")
+    if file_unique_id:
+        content_id = telegram_identity(file_unique_id)
+    else:
+        with source_path.open("rb") as video:
+            content_id = "upload_" + hashlib.file_digest(video, "sha256").hexdigest()
 
-    with tempfile.TemporaryDirectory() as directory:
-        temp_dir = Path(directory)
-        local_video = temp_dir / f"upload{source_path.suffix.lower() or '.mp4'}"
-        shutil.copy2(source_path, local_video)
+    def analyze():
+        with tempfile.TemporaryDirectory() as directory:
+            temp_dir = Path(directory)
+            local_video = temp_dir / f"upload{source_path.suffix.lower() or '.mp4'}"
+            shutil.copy2(source_path, local_video)
+            return _analyze_video(local_video, temp_dir, {
+                "title": None,
+                "description": caption,
+                "uploader": "Telegram",
+                "private": True,
+            })
 
-        print("1. Получаем длительность видео...")
-        duration = get_duration(local_video)
-
-        print("2. Извлекаем кадры...")
-        frames, timestamps, screen_text = extract_frames_adaptive(
-            local_video, temp_dir, duration
-        )
-
-        print("3. Распознаём речь...")
-        transcript = transcribe_audio(local_video, temp_dir)
-
-        print("4. Анализируем через Qwen...")
-        start_time = time.perf_counter()
-        metadata = {
-            "id": f"telegram_{file_id}",
-            "url": f"telegram://{file_id}",
-            "title": None,
-            "description": caption,
-            "uploader": "Telegram",
-        }
-        analysis = analyze_reel(
-            frames, timestamps, metadata, transcript, screen_text
-        )
-        qwen_time = time.perf_counter() - start_time
-
-        analysis_data = analysis.model_dump()
-        analysis_data["embedding"] = {
-            "model": MODEL_NAME,
-            "vector": make_embedding(analysis_data["search_text"]),
-        }
-
-        result = {
-            "url": metadata["url"],
-            "telegram_file_id": file_id,
-            "original_title": None,
-            "description": caption,
-            "uploader": "Telegram",
-            "duration_seconds": duration,
-            "transcript": transcript,
-            "frame_timestamps": timestamps,
-            "analysis": analysis_data,
-            "qwen_time_seconds": round(qwen_time, 2),
-        }
-
-        remote_path = f"app:/saves/{user_id}/telegram_{file_id}.json"
-        print("5. Загружаем JSON на Яндекс Диск...")
-        upload_json_to_yandex(result, remote_path, user_id=user_id)
-
-    print("6. Временные файлы удалены")
-    return result
+    return save_content(
+        JsonStore.from_env(), user_id, content_id, "telegram", None, analyze,
+        telegram_file_id=file_id,
+        telegram_file_unique_id=file_unique_id,
+        telegram_media_type=media_type if file_id else None,
+        caption=caption,
+    )
 
 
 if __name__ == "__main__":

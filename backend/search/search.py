@@ -226,9 +226,6 @@ def rerank_candidates(
         },
     )
 
-    print("\nОтвет Qwen до обработки:")
-    print(response.message.content)
-
     ranking = RerankResult.model_validate_json(
         response.message.content
     )
@@ -253,17 +250,6 @@ def rerank_candidates(
             "candidate": candidate,
             "relevance": assessment.relevance,
         })
-
-    print("\nОценки Qwen:")
-
-    for item in scored_candidates:
-        candidate = item["candidate"]
-
-        title = candidate["save"]["analysis"].get(
-            "title", "Без названия"
-        )
-
-        print(f"{item['relevance']} — {title}")
 
     missing_ids = set(candidates_by_id) - seen
 
