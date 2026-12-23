@@ -1,3 +1,4 @@
+import io
 import json
 import multiprocessing
 import os
@@ -271,19 +272,24 @@ class LocalIntegrationTests(unittest.TestCase):
         with patch.object(mini_app, "_telegram_user", return_value={"id": 101, "username": "shared"}):
             self.assertEqual(mini_app.app.test_client().get("/api/session").json["user_key"], "101")
         mini_app._set_job("private-job", user_id="101", status="queued")
-        path = self.root / "upload.mp4"
-        path.write_bytes(b"upload")
-        with patch.object(mini_app, "process_uploaded_video", return_value={
-            "_save_id": "private-id", "analysis": ANALYSIS, "url": None, "telegram_file_id": "private",
+        with patch.object(mini_app, "process_reel", return_value={
+            "_save_id": "private-id", "analysis": ANALYSIS, "url": None, "source": "telegram",
+            "telegram_file_id": "private",
         }) as process:
-            mini_app._run_processing("private-job", user_id="101", reel_url=None, upload_path=path)
-            process.assert_called_once_with(path, user_id="101")
-        self.assertFalse(path.exists())
+            mini_app._run_processing("private-job", user_id="101", reel_url=REEL)
+            process.assert_called_once_with(REEL, user_id="101")
         with patch.object(mini_app, "_telegram_user", return_value={"id": 202, "username": "shared"}):
             self.assertEqual(mini_app.app.test_client().get("/api/jobs/private-job").status_code, 404)
         with patch.object(mini_app, "_telegram_user", return_value={"id": 101, "username": "changed"}):
-            result = mini_app.app.test_client().get("/api/jobs/private-job").json["result"]
-        self.assertEqual(result, {"id": "private-id", "title": "Суп", "summary": "Рецепт супа", "url": None})
+            client = mini_app.app.test_client()
+            result = client.get("/api/jobs/private-job").json["result"]
+            rejected = client.post("/api/process", data={"video": (io.BytesIO(b"video"), "clip.mp4")})
+        self.assertEqual(result["id"], "private-id")
+        self.assertEqual(result["original"], "telegram")
+        self.assertIsNone(result["url"])
+        self.assertNotIn("telegram_file_id", result)
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("боту", rejected.json["error"])
 
     def test_two_processes_analyze_public_reel_once(self):
         context = multiprocessing.get_context("spawn")

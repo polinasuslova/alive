@@ -18,7 +18,7 @@ from backend.storage.yandex_storage import JsonStore
 
 ANALYSIS_FIELDS = (
     "original_title", "description", "uploader", "duration_seconds",
-    "transcript", "frame_timestamps", "analysis", "qwen_time_seconds",
+    "transcript", "frame_timestamps", "analysis", "analysis_metadata", "qwen_time_seconds",
 )
 
 

@@ -6,7 +6,7 @@ import os
 import re
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from urllib.parse import urlsplit
 
 
@@ -35,16 +35,23 @@ def user_folder(user_id: str | int) -> str:
     return f"app:/users/{key}"
 
 
+INSTAGRAM_CONTENT_ID = r"instagram_(?:[0-9a-f]{2}){1,64}"
+PRIVATE_CONTENT_ID = r"(?:telegram|upload|telegram_legacy)_[0-9a-f]{64}"
+TRACKER_DEFAULTS = {"status": "saved", "planned_date": None, "completed_date": None}
+
+
 def save_path(user_id, content_id: str) -> str:
+    if not re.fullmatch(f"(?:{INSTAGRAM_CONTENT_ID}|{PRIVATE_CONTENT_ID})", content_id):
+        raise ValueError("Некорректный идентификатор сохранения")
     return f"{user_folder(user_id)}/saves/{content_id}.json"
 
 
 def content_path(user_id, content_id: str, source: str) -> str:
-    if source == "instagram" and re.fullmatch(r"instagram_[0-9a-f]{2,128}", content_id):
+    if source == "instagram" and re.fullmatch(INSTAGRAM_CONTENT_ID, content_id):
         return f"app:/content/{content_id}.json"
     if (
         source == "telegram"
-        and re.fullmatch(r"(?:telegram|upload|telegram_legacy)_[0-9a-f]{64}", content_id)
+        and re.fullmatch(PRIVATE_CONTENT_ID, content_id)
     ):
         return f"{user_folder(user_id)}/private_content/{content_id}.json"
     raise ValueError("Некорректный идентификатор контента")
@@ -113,7 +120,11 @@ def _resolve_save(store, user_id, content_id: str, save: dict) -> dict | None:
 
 
 def load_user_save(store, user_id, content_id: str) -> dict | None:
-    save = store.read(save_path(user_id, content_id))
+    try:
+        path = save_path(user_id, content_id)
+    except ValueError:
+        return None
+    save = store.read(path)
     return _resolve_save(store, user_id, content_id, save) if save is not None else None
 
 
@@ -147,6 +158,7 @@ def save_content(store, user_id, content_id, source, url, analyze, **metadata):
             save = make_save(
                 content_id, source, reference, url,
                 saved_at=datetime.now(timezone.utc).isoformat(),
+                **TRACKER_DEFAULTS,
                 **metadata,
             )
             if not store.create(path, save):
@@ -157,3 +169,52 @@ def save_content(store, user_id, content_id, source, url, analyze, **metadata):
         ):
             raise ValueError("Некорректная ссылка на анализ")
         return {**content, **save, "analysis": analysis, "_save_id": content_id}
+
+
+class TrackerValidationError(ValueError):
+    pass
+
+
+def update_tracker(store, user_id, content_id, payload):
+    if not isinstance(payload, dict) or set(payload) - {
+        "status", "planned_date", "completed_date", "initialize",
+    }:
+        raise TrackerValidationError("Разрешено изменять только поля трекера")
+    status = payload.get("status")
+    if status not in ("saved", "planned", "done"):
+        raise TrackerValidationError("Некорректный статус")
+    initialize = payload.get("initialize", False)
+    if type(initialize) is not bool:
+        raise TrackerValidationError("Некорректный режим обновления")
+    fields = {**TRACKER_DEFAULTS, "status": status}
+    date_field = {"planned": "planned_date", "done": "completed_date"}.get(status)
+    for field in ("planned_date", "completed_date"):
+        value = payload.get(field)
+        if field == date_field:
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                raise TrackerValidationError("Укажите дату в формате ГГГГ-ММ-ДД")
+            try:
+                fields[field] = date.fromisoformat(value).isoformat()
+            except ValueError as error:
+                raise TrackerValidationError("Некорректная дата") from error
+        elif value is not None:
+            raise TrackerValidationError("Дата не соответствует статусу")
+    try:
+        path = save_path(user_id, content_id)
+    except ValueError:
+        return None
+    with content_lock(store, path):
+        save = store.read(path)
+        if save is None:
+            return None
+        resolved = _resolve_save(store, user_id, content_id, save)
+        if resolved is None:
+            return None
+        if initialize and any(key in save for key in TRACKER_DEFAULTS):
+            return resolved
+        if status == "done" and save.get("status") == "done" and save.get("completed_date"):
+            return resolved
+        updated = {**save, **fields}
+        if updated != save:
+            store.replace(path, updated)
+        return {**resolved, **fields}

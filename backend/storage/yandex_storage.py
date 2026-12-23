@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+import time
 from pathlib import Path, PurePosixPath
 
 import requests
@@ -78,6 +79,14 @@ class JsonStore:
 
     def create(self, path: str, data: dict) -> bool:
         """Publish a complete object once. Return False if it already exists."""
+        return self._write(path, data, overwrite=False)
+
+    def replace(self, path: str, data: dict) -> None:
+        """Publish an update while the caller holds the lock for this path."""
+        if not self._write(path, data, overwrite=True):
+            raise RuntimeError("Конфликт при обновлении сохранения")
+
+    def _write(self, path: str, data: dict, *, overwrite: bool) -> bool:
         relative = _relative(path)
         payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         if not self.token:
@@ -88,7 +97,10 @@ class JsonStore:
                 try:
                     pending.write(payload)
                     pending.close()
-                    os.link(temporary, target)
+                    if overwrite:
+                        os.replace(temporary, target)
+                    else:
+                        os.link(temporary, target)
                 except FileExistsError:
                     return False
                 finally:
@@ -96,11 +108,12 @@ class JsonStore:
                     temporary.unlink(missing_ok=True)
             return True
 
-        for parent in reversed(relative.parents):
-            if parent != PurePosixPath("."):
-                self._ensure_folder(f"app:/{parent.as_posix()}")
+        if not overwrite:
+            for parent in reversed(relative.parents):
+                if parent != PurePosixPath("."):
+                    self._ensure_folder(f"app:/{parent.as_posix()}")
 
-        response = self._request("GET", "/upload", path=path, overwrite="false")
+        response = self._request("GET", "/upload", path=path, overwrite="true" if overwrite else "false")
         if response.status_code == 409:
             return False
         response.raise_for_status()
@@ -113,9 +126,15 @@ class JsonStore:
         if delivery.status_code == 409:
             return False
         delivery.raise_for_status()
-        if delivery.status_code != 201:
-            raise RuntimeError(f"Яндекс Диск не подтвердил запись {path}")
-        return True
+        if delivery.status_code == 201:
+            return True
+        if delivery.status_code == 202:
+            # The uploader accepted the bytes, but the object may still be pending.
+            for _ in range(5):
+                if self.read(path) == data:
+                    return True
+                time.sleep(0.5)
+        raise RuntimeError(f"Яндекс Диск не подтвердил запись {path}")
 
     def entries(self, folder: str, *, kind: str = "file") -> list[str]:
         relative = _relative(folder)

@@ -27,13 +27,16 @@ from backend.storage.saves import instagram_identity
 BASE_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(BASE_DIR / ".env")
 logging.basicConfig(level=logging.INFO)
+# Telegram API request URLs contain the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
 HELP = (
     "Я Alive ✨\n\n"
     "Сохраняю видео и ссылки на Instagram Reels и нахожу нужные идеи по смыслу.\n\n"
-    "В Mini App можно добавить видео или найти что-то в своих сохранёнках."
+    "Отправь видео сюда. В Mini App можно добавить ссылку или найти сохранёнку."
 )
 
 
@@ -54,7 +57,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await cleanup.delete()
     except Exception:
-        logger.debug("Не удалось удалить техническое сообщение", exc_info=True)
+        logger.debug("Не удалось удалить техническое сообщение")
     await update.message.reply_text(HELP, reply_markup=mini_app_keyboard())
 
 
@@ -129,6 +132,10 @@ def main():
         .post_init(reset_menu_button)
         .build()
     )
+    async def report_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+        logger.warning("Ошибка Telegram-бота (%s)", type(context.error).__name__)
+
+    application.add_error_handler(report_error)
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", start))
     private = filters.ChatType.PRIVATE

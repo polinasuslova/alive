@@ -37,31 +37,185 @@
   <div class="modal" id="filters-modal" role="dialog" aria-modal="true"><div class="sheet"><div class="grip"></div><div class="sheet-head"><h2>Чем заняться?</h2><button class="icon-btn" data-close aria-label="Закрыть">×</button></div><div id="filters-content"></div></div></div>
   <div class="toast" id="toast" role="status"></div>
   <script>
-    const tg=window.Telegram?.WebApp; tg?.ready(); tg?.expand(); const initData=tg?.initData||'', user=tg?.initDataUnsafe?.user||null, userKey=user?.id?`tg_${user.id}`:(location.hostname==='127.0.0.1'||location.hostname==='localhost'?'dev_browser':'unknown'), storageKey=`alive_mini_app_v2_${userKey}`, headers=()=>({'X-Telegram-Init-Data':initData}), $=id=>document.getElementById(id);
+    const tg=window.Telegram?.WebApp;
+    tg?.ready(); tg?.expand();
+    const initData=tg?.initData||'', $=id=>document.getElementById(id);
+    let user=null, storageKey=null;
+    const pending=new Set();
+    let revision=0, refreshSequence=0;
+
+    async function api(path, options={}){
+      const response=await fetch(path,{...options,headers:{
+        'X-Telegram-Init-Data':initData,...options.headers,
+      }});
+      const data=await response.json().catch(()=>({}));
+      if(!response.ok)throw Error(data.error||'Не удалось выполнить запрос');
+      return data;
+    }
+
+    function writeTracker(id, fields){
+      return api(`/api/saves/${encodeURIComponent(id)}`,{
+        method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify(fields),
+      });
+    }
     const esc=text=>String(text??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c])), localISO=d=>{const x=new Date(d);x.setMinutes(x.getMinutes()-x.getTimezoneOffset());return x.toISOString().slice(0,10)}, today=()=>localISO(new Date()), parseISO=value=>{const [y,m,d]=value.split('-').map(Number);return new Date(y,m-1,d)}, dateLabel=value=>parseISO(value).toLocaleDateString('ru-RU',{day:'numeric',month:'long'}), shortDate=value=>parseISO(value).toLocaleDateString('ru-RU',{day:'numeric',month:'short'}), uid=()=>crypto?.randomUUID?.()||`idea_${Date.now()}_${Math.random().toString(16).slice(2)}`;
-    const blank=()=>({version:2,items:[],plans:{},done:{},query:'',results:[],selectedDate:today(),filters:{}}); let state=load(), current='today', month=new Date(new Date().getFullYear(),new Date().getMonth(),1), activePlan=null;
-    function load(){if(userKey==='unknown')return blank();try{const x=JSON.parse(localStorage.getItem(storageKey)||'null');return x?.version===2?{...blank(),...x}:blank()}catch{return blank()}} function save(){if(userKey==='unknown')return false;try{localStorage.setItem(storageKey,JSON.stringify(state));return true}catch{return false}}
+    const blank=()=>({items:[],plans:{},done:{},query:'',results:[],selectedDate:today(),filters:{}});
+    let state=blank(), current='today', month=new Date(new Date().getFullYear(),new Date().getMonth(),1), activePlan=null;
+
+    function readLocal(key){
+      try{return JSON.parse(localStorage.getItem(key)||'null')}catch{return null}
+    }
+    function save(){
+      if(!storageKey)return;
+      const {query,selectedDate,filters}=state;
+      try{localStorage.setItem(storageKey,JSON.stringify({query,selectedDate,filters}))}catch{}
+    }
+
+    function registerItem(item){
+      const index=state.items.findIndex(existing=>existing.id===item.id);
+      if(index<0)state.items.unshift(item);
+      else state.items[index]=item;
+      state.results=state.results.map(existing=>existing.id===item.id?item:existing);
+      delete state.plans[item.id];
+      delete state.done[item.id];
+      if(item.status==='planned')state.plans[item.id]=item.planned_date;
+      if(item.status==='done')state.done[item.id]=[item.completed_date];
+      return item;
+    }
+
+    async function refreshSaves(){
+      const observed=revision, sequence=++refreshSequence;
+      const {saves}=await api('/api/saves');
+      if(sequence!==refreshSequence||revision!==observed||pending.size)return;
+      state.items=[]; state.plans={}; state.done={};
+      saves.slice().reverse().forEach(registerItem);
+      state.results=state.results.filter(item=>state.items.some(saved=>saved.id===item.id));
+      render();
+    }
+
+    async function importLocalTracker(items, legacy){
+      for(const saved of items){
+        if(saved.tracker_initialized)continue;
+        const matches=(legacy?.items||[]).filter(item=>item.id===saved.id||Boolean(saved.url&&item.url===saved.url));
+        if(matches.length!==1)continue;
+        const identity=matches[0].id;
+        const completed=(legacy.done?.[identity]||[]).find(date=>typeof date==='string');
+        const planned=legacy.plans?.[identity];
+        const fields=completed?{status:'done',completed_date:completed}:planned?{status:'planned',planned_date:planned}:null;
+        if(fields)await writeTracker(saved.id,{...fields,initialize:true});
+      }
+    }
+
+    async function openSession(){
+      try{
+        const session=await api('/api/session');
+        user=session.user;
+        const key=session.user_key==='dev'?'dev_browser':`tg_${session.user_key}`;
+        storageKey=`alive_mini_app_ui_${key}`;
+        const legacy=readLocal(`alive_mini_app_v2_${key}`);
+        const prefs=readLocal(storageKey)||legacy||{};
+        state.query=typeof prefs.query==='string'?prefs.query:'';
+        state.selectedDate=prefs.selectedDate||today();
+        state.filters=prefs.filters||{};
+        await refreshSaves();
+        if(legacy){
+          try{await importLocalTracker(state.items,legacy)}
+          finally{await refreshSaves()}
+        }
+      }catch(error){toast(error.message)}
+    }
+
+    async function changeTracker(id, fields, onSaved){
+      if(pending.has(id))return;
+      pending.add(id); revision++;
+      try{
+        registerItem(await writeTracker(id, fields));
+        onSaved();
+        render();
+      }catch(error){toast(error.message)}
+      finally{pending.delete(id);revision++}
+    }
     function cover(item){const link=item.url&&/^https?:\/\//i.test(item.url);return `<div class="cover"><svg viewBox="0 0 120 120" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" d="M60 104V46M60 74 35 55M60 64l25-21M60 46C52 26 34 24 24 38c17 3 28 11 36 24M60 46c8-20 26-22 36-8-17 3-28 11-36 24"/><path fill="currentColor" d="M53 105h14v5H53z"/></svg>${link?`<a class="play" href="${esc(item.url)}" target="_blank" rel="noopener" aria-label="Открыть оригинал">▶</a>`:''}</div>`}
-    function normalize(raw,source='saved'){return {id:raw.id||raw.url||`${raw.title}|${raw.summary}`||uid(),title:raw.title||'Без названия',summary:raw.summary||'',url:raw.url||'',addedAt:raw.addedAt||today(),source:raw.source||source}} function addItem(raw,source='saved'){const x=normalize(raw,source),found=state.items.find(i=>i.id===x.id||(x.url&&i.url===x.url));if(found)return found;state.items.unshift(x);state.items=state.items.slice(0,100);save();return x}
     const done=id=>Boolean(state.done[id]?.length), plan=id=>state.plans[id]||null, totalDone=()=>Object.keys(state.done).length, plansOn=date=>Object.entries(state.plans).filter(([,v])=>v===date).map(([id])=>state.items.find(i=>i.id===id)).filter(Boolean), doneOn=date=>Object.entries(state.done).filter(([,v])=>v.includes(date)).map(([id])=>state.items.find(i=>i.id===id)).filter(Boolean);
     function status(text,error=false){const el=document.querySelector('.screen.active #status');if(el){el.textContent=text;el.classList.toggle('error',error)}} function toast(text){const el=$('toast');el.textContent=text;el.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('show'),2500)} function empty(title,text,buttons=''){return `<div class="card empty"><strong>${esc(title)}</strong><span>${esc(text)}</span>${buttons?`<div class="actions" style="justify-content:center">${buttons}</div>`:''}</div>`}
-    function actions(item){return `<div class="actions">${item.url&&/^https?:\/\//i.test(item.url)?`<a class="btn ghost small" href="${esc(item.url)}" target="_blank" rel="noopener">Открыть оригинал</a>`:''}${done(item.id)?`<button class="btn small ghost" data-action="undo" data-id="${esc(item.id)}">Отменить выполнение</button>`:`<button class="btn small ghost" data-action="plan" data-id="${esc(item.id)}">${plan(item.id)?`План: ${esc(shortDate(plan(item.id)))}`:'Запланировать'}</button><button class="btn small primary" data-action="done" data-id="${esc(item.id)}">Сделано ✓</button>`}</div>`}
+    function originalAction(item){
+      if(item.original==='link')return `<a class="btn ghost small" href="${esc(item.url)}" target="_blank" rel="noopener">Открыть оригинал</a>`;
+      if(item.original==='telegram')return `<button class="btn ghost small" data-action="original" data-id="${esc(item.id)}">Получить видео в чате</button>`;
+      return '<span class="muted">Оригинал недоступен</span>';
+    }
+    function actions(item){return `<div class="actions">${originalAction(item)}${done(item.id)?`<button class="btn small ghost" data-action="undo" data-id="${esc(item.id)}">Отменить выполнение</button>`:`<button class="btn small ghost" data-action="plan" data-id="${esc(item.id)}">${plan(item.id)?`План: ${esc(shortDate(plan(item.id)))}`:'Запланировать'}</button><button class="btn small primary" data-action="done" data-id="${esc(item.id)}">Сделано ✓</button>`}</div>`}
+    async function sendOriginal(id, button){
+      button.disabled=true;
+      try{
+        await api(`/api/saves/${encodeURIComponent(id)}/original`,{method:'POST'});
+        toast('Видео отправлено в чат с ботом');
+      }catch(error){toast(error.message)}
+      finally{button.disabled=false}
+    }
     function card(item,compact=false){if(compact)return `<div class="compact"><div class="compact-main"><div class="compact-title">${esc(item.title)}</div><div class="compact-date">${plan(item.id)?`План: ${esc(shortDate(plan(item.id)))}`:'Идея'}</div></div>${actions(item)}</div>`;return `<article class="card">${cover(item)}<div class="eyebrow" style="margin-top:14px">${done(item.id)?'Выполнено':plan(item.id)?`План · ${esc(dateLabel(plan(item.id)))}`:'Идея'}</div><h3 class="card-title">${esc(item.title)}</h3>${item.summary?`<p class="card-summary">${esc(item.summary)}</p>`:''}${actions(item)}</article>`}
     function render(){document.documentElement.dataset.theme=tg?.colorScheme==='dark'?'dark':'light';document.querySelectorAll('.screen').forEach(x=>x.classList.toggle('active',x.dataset.screen===current));document.querySelectorAll('.nav-item').forEach(x=>x.classList.toggle('active',x.dataset.go===current));renderToday();renderFind();renderAdd();renderCalendar();renderProfile()}
-    function renderToday(){const name=user?.first_name?`, ${esc(user.first_name)}`:'', ideas=state.items.filter(i=>!done(i.id)), idea=ideas[0], plans=plansOn(today()).concat(plansOn(localISO(Date.now()+86400000)));$('today-screen').innerHTML=`<div class="head"><div><h1>Сегодня</h1><p class="hello">Рада видеть${name} ✨</p></div><span class="eyebrow">Alive</span></div><div class="stack">${idea?`<article class="card hero">${cover(idea)}<div class="hero-copy"><div class="eyebrow">Идея дня · сохранено ${esc(dateLabel(idea.addedAt))}</div><h2 class="card-title">${esc(idea.title)}</h2>${idea.summary?`<p class="card-summary">${esc(idea.summary)}</p>`:''}${actions(idea)}${ideas.length>1?'<button class="btn link" data-action="next">Другая идея →</button>':''}</div></article>`:empty('Что попробуем сегодня?','Добавь первое видео или найди идею в своих сохранёнках.','<button class="btn primary" data-go="add">Добавить видео</button><button class="btn ghost" data-go="find">Найти идею</button>')}<button class="btn primary" data-filters>Чем заняться?</button><section class="card"><div class="head" style="margin:0"><div><h2>На этой неделе</h2><p class="muted">Ближайшие планы и идеи</p></div><button class="btn link" data-go="calendar">Календарь →</button></div>${plans.length?`<div class="list">${plans.slice(0,3).map(i=>card(i,true)).join('')}</div>`:'<div class="empty">Пока нет планов. Запланируй идею на карточке.</div>'}</section><button class="soft" data-go="profile" style="width:100%;text-align:left;border:0"><strong>♧ Твой сад</strong><span class="muted"> · ${totalDone()} выполненных идей</span></button></div>`}
+    function renderToday(){const name=user?.first_name?`, ${esc(user.first_name)}`:'', ideas=state.items.filter(i=>!done(i.id)), idea=ideas[0], plans=plansOn(today()).concat(plansOn(localISO(Date.now()+86400000)));$('today-screen').innerHTML=`<div class="head"><div><h1>Сегодня</h1><p class="hello">Рада видеть${name} ✨</p></div><span class="eyebrow">Alive</span></div><div class="stack">${idea?`<article class="card hero">${cover(idea)}<div class="hero-copy"><div class="eyebrow">Идея дня${idea.saved_at?` · сохранено ${esc(dateLabel(idea.saved_at.slice(0,10)))}`: ''}</div><h2 class="card-title">${esc(idea.title)}</h2>${idea.summary?`<p class="card-summary">${esc(idea.summary)}</p>`:''}${actions(idea)}${ideas.length>1?'<button class="btn link" data-action="next">Другая идея →</button>':''}</div></article>`:empty('Что попробуем сегодня?','Добавь первое видео или найди идею в своих сохранёнках.','<button class="btn primary" data-go="add">Добавить видео</button><button class="btn ghost" data-go="find">Найти идею</button>')}<button class="btn primary" data-filters>Чем заняться?</button><section class="card"><div class="head" style="margin:0"><div><h2>На этой неделе</h2><p class="muted">Ближайшие планы и идеи</p></div><button class="btn link" data-go="calendar">Календарь →</button></div>${plans.length?`<div class="list">${plans.slice(0,3).map(i=>card(i,true)).join('')}</div>`:'<div class="empty">Пока нет планов. Запланируй идею на карточке.</div>'}</section><button class="soft" data-go="profile" style="width:100%;text-align:left;border:0"><strong>♧ Твой сад</strong><span class="muted"> · ${totalDone()} выполненных идей</span></button></div>`}
     function renderFind(){const results=state.results.length?state.results.map(card).join(''):state.query?empty('Ничего подходящего не нашёл','Попробуй изменить запрос 🥺'):'';$('find-screen').innerHTML=`<div class="head"><div><h1>Найти идею</h1><p class="hello">Подбор по смыслу из твоих сохранёнок.</p></div></div><div class="stack"><section class="card form"><textarea id="query" placeholder="Чем бы заняться сегодня вечером?">${esc(state.query)}</textarea><div class="actions"><button class="btn primary" id="search-btn">⌕ Найти</button><button class="btn ghost" data-filters>Чем заняться?</button></div></section><div id="status"></div><div class="results">${results}</div></div>`;$('query').addEventListener('input',e=>{state.query=e.target.value;save()});$('search-btn').addEventListener('click',()=>runSearch(state.query))}
-    function renderAdd(){$('add-screen').innerHTML=`<div class="head"><div><h1>Добавить</h1><p class="hello">Сохрани видео или Instagram Reels.</p></div></div><section class="card form"><label class="file-label">🎬 Выбрать видео<input id="video" type="file" accept="video/*"></label><div class="file-name" id="file-name">Или вставь ссылку на Instagram Reels</div><input id="url" type="url" placeholder="https://www.instagram.com/reel/"><button class="btn primary" id="save-btn">Сохранить</button><div id="status"></div></section><div class="results"></div>`;$('video').addEventListener('change',()=>$('file-name').textContent=$('video').files[0]?.name||'Или вставь ссылку на Instagram Reels');$('save-btn').addEventListener('click',processVideo)}
+    function renderAdd(){
+      $('add-screen').innerHTML=`<div class="head"><div><h1>Добавить</h1><p class="hello">Вставь ссылку на Instagram Reels или отправь видеофайл боту Alive в личном чате.</p></div></div><section class="card form"><input id="url" type="url" placeholder="https://www.instagram.com/reel/"><button class="btn primary" id="save-btn">Сохранить</button><div id="status"></div></section><div class="results"></div>`;
+      $('save-btn').addEventListener('click',processVideo);
+    }
     function renderCalendar(){const y=month.getFullYear(),m=month.getMonth(),offset=(new Date(y,m,1).getDay()+6)%7,days=new Date(y,m+1,0).getDate(),cells=[];for(let i=0;i<offset;i++)cells.push('<div class="calendar-cell muted"></div>');for(let d=1;d<=days;d++){const date=localISO(new Date(y,m,d)),selected=date===state.selectedDate;cells.push(`<button class="calendar-cell ${selected?'selected ':''}${date===today()?'today':''}" data-date="${date}">${d}<span class="marks">${plansOn(date).length?'•':''}${doneOn(date).length?'✓':''}</span></button>`)}const selected=plansOn(state.selectedDate).concat(doneOn(state.selectedDate));$('calendar-screen').innerHTML=`<div class="head"><div><h1>Календарь</h1><p class="hello">Планы и выполненные идеи.</p></div></div><section class="card"><div class="calendar-head"><button class="icon-btn" data-month="prev">‹</button><h2>${month.toLocaleDateString('ru-RU',{month:'long',year:'numeric'})}</h2><button class="icon-btn" data-month="next">›</button></div><div class="calendar-weekdays">${['Пн','Вт','Ср','Чт','Пт','Сб','Вс'].map(x=>`<span>${x}</span>`).join('')}</div><div class="calendar-grid">${cells.join('')}</div><div class="legend"><span>• план</span><span>✓ выполнено</span><button class="btn link small" data-month="today">Сегодня</button></div></section><section class="card"><div class="eyebrow">${esc(dateLabel(state.selectedDate))}</div>${selected.length?`<div class="list">${selected.map(i=>card(i,true)).join('')}</div>`:empty('Пустой день','Здесь пока нет планов.','<button class="btn primary" data-go="find">Выбрать идею</button>')}</section>`;$('calendar-screen').querySelectorAll('[data-date]').forEach(x=>x.onclick=()=>{state.selectedDate=x.dataset.date;save();renderCalendar()});$('calendar-screen').querySelectorAll('[data-month]').forEach(x=>x.onclick=()=>{if(x.dataset.month==='prev')month.setMonth(month.getMonth()-1);if(x.dataset.month==='next')month.setMonth(month.getMonth()+1);if(x.dataset.month==='today')month=new Date(new Date().getFullYear(),new Date().getMonth(),1);renderCalendar()})}
     function tree(stage){const foliage=stage>=3?'<circle cx="35" cy="52" r="18" fill="#7668e8"/><circle cx="94" cy="54" r="18" fill="#7668e8"/><circle cx="65" cy="35" r="23" fill="#8d82f7"/>':stage===2?'<circle cx="65" cy="50" r="18" fill="#8d82f7"/><circle cx="45" cy="65" r="13" fill="#7668e8"/>':stage===1?'<path d="M65 90V57c0-15 9-22 20-26" stroke="#7668e8" stroke-width="7" fill="none" stroke-linecap="round"/>':'<ellipse cx="65" cy="100" rx="17" ry="8" fill="#9a8ad0"/>',flowers=stage>=4?'<circle cx="48" cy="42" r="5" fill="#f0c84b"/><circle cx="84" cy="39" r="5" fill="#f0c84b"/><circle cx="66" cy="23" r="5" fill="#f0c84b"/>':'';return `<svg viewBox="0 0 130 130" aria-label="Дерево Alive">${foliage}${flowers}<path d="M65 112V67" stroke="#7762ad" stroke-width="8" stroke-linecap="round"/></svg>`}
     function weeks(){const set=new Set(Object.values(state.done).flat().map(x=>{const d=parseISO(x);d.setDate(d.getDate()-((d.getDay()+6)%7));return localISO(d)}));let n=0,d=new Date();d.setDate(d.getDate()-((d.getDay()+6)%7));while(set.has(localISO(d))){n++;d.setDate(d.getDate()-7)}return n}
-    function renderProfile(){const n=totalDone(),stage=n>=30?4:n>=15?3:n>=5?2:n>=1?1:0,threshold=[1,5,15,30].find(x=>n<x),start=new Date();start.setDate(start.getDate()-((start.getDay()+6)%7)),dates=Array.from({length:7},(_,i)=>localISO(new Date(start.getFullYear(),start.getMonth(),start.getDate()+i))),week=dates.filter(x=>doneOn(x).length).length,ach=[['🌱','Первый росток','Выполнена 1 идея',n>=1],['🌿','Набираю темп','5 разных идей',n>=5],['☀','Активная неделя','3 дня одной недели',week>=3],['♧','В ритме','4 недели подряд',weeks()>=4]],names=['Семечко','Росток','Молодое растение','Дерево','Цветущее дерево'];$('profile-screen').innerHTML=`<div class="head"><div><h1>Профиль</h1><p class="hello">${user?.first_name?esc(user.first_name):'Твой'} сад идей.</p></div></div><div class="stack"><section class="card profile-hero"><div class="tree">${tree(stage)}</div><h2>${names[stage]}</h2><p class="muted">${threshold?`Ещё ${threshold-n} идеи до нового листочка`:'Сад полностью расцвёл'}</p><div class="progress"><span style="width:${threshold?Math.min(100,n/threshold*100):100}%"></span></div><div class="stats"><div class="stat"><strong>${n}</strong><span>Всего выполнено</span></div><div class="stat"><strong>${week}</strong><span>На этой неделе</span></div><div class="stat"><strong>${state.items.length}</strong><span>Сохранено</span></div><div class="stat"><strong>${Object.keys(state.plans).length}</strong><span>В планах</span></div></div></section><section class="card"><h2>Активность</h2><div class="activity">${dates.map(x=>`<div class="activity-day">${parseISO(x).toLocaleDateString('ru-RU',{weekday:'short'}).slice(0,2)}<div class="activity-dot ${doneOn(x).length?'done':''}"></div></div>`).join('')}</div></section><section class="card"><h2>Достижения</h2><div class="achievements">${ach.map(a=>`<button class="achievement ${a[3]?'':'locked'}" data-ach="${esc(a[1])}"><span class="badge">${a[3]?a[0]:'🔒'}</span><strong>${esc(a[1])}</strong><span>${esc(a[2])}</span></button>`).join('')}</div></section><p class="hint">Планы и прогресс хранятся на этом устройстве.</p>${state.items.filter(i=>done(i.id)).length?`<section class="card"><h2>Выполненные идеи</h2><div class="list">${state.items.filter(i=>done(i.id)).slice(0,10).map(i=>card(i,true)).join('')}</div></section>`:''}</div>`;$('profile-screen').querySelectorAll('[data-ach]').forEach(x=>x.onclick=()=>toast(x.classList.contains('locked')?'Достижение пока не открыто':`Открыто: ${x.dataset.ach}`))}
+    function renderProfile(){const n=totalDone(),stage=n>=30?4:n>=15?3:n>=5?2:n>=1?1:0,threshold=[1,5,15,30].find(x=>n<x),start=new Date();start.setDate(start.getDate()-((start.getDay()+6)%7)),dates=Array.from({length:7},(_,i)=>localISO(new Date(start.getFullYear(),start.getMonth(),start.getDate()+i))),week=dates.filter(x=>doneOn(x).length).length,ach=[['🌱','Первый росток','Выполнена 1 идея',n>=1],['🌿','Набираю темп','5 разных идей',n>=5],['☀','Активная неделя','3 дня одной недели',week>=3],['♧','В ритме','4 недели подряд',weeks()>=4]],names=['Семечко','Росток','Молодое растение','Дерево','Цветущее дерево'];$('profile-screen').innerHTML=`<div class="head"><div><h1>Профиль</h1><p class="hello">${user?.first_name?esc(user.first_name):'Твой'} сад идей.</p></div></div><div class="stack"><section class="card profile-hero"><div class="tree">${tree(stage)}</div><h2>${names[stage]}</h2><p class="muted">${threshold?`Ещё ${threshold-n} идеи до нового листочка`:'Сад полностью расцвёл'}</p><div class="progress"><span style="width:${threshold?Math.min(100,n/threshold*100):100}%"></span></div><div class="stats"><div class="stat"><strong>${n}</strong><span>Всего выполнено</span></div><div class="stat"><strong>${week}</strong><span>На этой неделе</span></div><div class="stat"><strong>${state.items.length}</strong><span>Сохранено</span></div><div class="stat"><strong>${Object.keys(state.plans).length}</strong><span>В планах</span></div></div></section><section class="card"><h2>Активность</h2><div class="activity">${dates.map(x=>`<div class="activity-day">${parseISO(x).toLocaleDateString('ru-RU',{weekday:'short'}).slice(0,2)}<div class="activity-dot ${doneOn(x).length?'done':''}"></div></div>`).join('')}</div></section><section class="card"><h2>Достижения</h2><div class="achievements">${ach.map(a=>`<button class="achievement ${a[3]?'':'locked'}" data-ach="${esc(a[1])}"><span class="badge">${a[3]?a[0]:'🔒'}</span><strong>${esc(a[1])}</strong><span>${esc(a[2])}</span></button>`).join('')}</div></section><p class="hint">Планы и прогресс доступны на всех устройствах с этим аккаунтом Telegram.</p>${state.items.filter(i=>done(i.id)).length?`<section class="card"><h2>Выполненные идеи</h2><div class="list">${state.items.filter(i=>done(i.id)).slice(0,10).map(i=>card(i,true)).join('')}</div></section>`:''}</div>`;$('profile-screen').querySelectorAll('[data-ach]').forEach(x=>x.onclick=()=>toast(x.classList.contains('locked')?'Достижение пока не открыто':`Открыто: ${x.dataset.ach}`))}
     function open(id){$(id).classList.add('open')} function close(){document.querySelectorAll('.modal').forEach(x=>x.classList.remove('open'));activePlan=null}
-    function planModal(item){activePlan=item;const tomorrow=localISO(Date.now()+86400000),now=new Date(),daysToSaturday=(6-now.getDay()+7)%7||7,weekend=localISO(Date.now()+daysToSaturday*86400000),current=plan(item.id);$('plan-content').innerHTML=`<p class="muted">${esc(item.title)}</p><div class="chips" style="margin-top:14px"><button class="chip" data-pdate="${today()}">Сегодня</button><button class="chip" data-pdate="${tomorrow}">Завтра</button><button class="chip" data-pdate="${weekend}">На выходных</button></div><label class="hint" style="display:block;margin-top:16px">Или выбери дату<input id="custom-date" type="date" min="${today()}" value="${current||''}" style="display:block;margin-top:7px;width:100%;padding:12px;border:1px solid var(--line);border-radius:14px;background:var(--surface);color:var(--text)"></label><div class="actions"><button class="btn primary" id="add-plan">Добавить в планы</button>${current?'<button class="btn ghost" id="remove-plan">Удалить из планов</button>':''}</div>`;document.querySelectorAll('[data-pdate]').forEach(x=>x.onclick=()=>$('custom-date').value=x.dataset.pdate);$('add-plan').onclick=()=>{const date=$('custom-date').value;if(!date)return toast('Выбери дату');state.plans[item.id]=date;state.selectedDate=date;save();close();render();toast('Добавлено в планы')};$('remove-plan')?.addEventListener('click',()=>{delete state.plans[item.id];save();close();render();toast('План удалён')});open('plan-modal')}
+    function planModal(item){activePlan=item;const tomorrow=localISO(Date.now()+86400000),now=new Date(),daysToSaturday=(6-now.getDay()+7)%7||7,weekend=localISO(Date.now()+daysToSaturday*86400000),current=plan(item.id);$('plan-content').innerHTML=`<p class="muted">${esc(item.title)}</p><div class="chips" style="margin-top:14px"><button class="chip" data-pdate="${today()}">Сегодня</button><button class="chip" data-pdate="${tomorrow}">Завтра</button><button class="chip" data-pdate="${weekend}">На выходных</button></div><label class="hint" style="display:block;margin-top:16px">Или выбери дату<input id="custom-date" type="date" min="${today()}" value="${current||''}" style="display:block;margin-top:7px;width:100%;padding:12px;border:1px solid var(--line);border-radius:14px;background:var(--surface);color:var(--text)"></label><div class="actions"><button class="btn primary" id="add-plan">Добавить в планы</button>${current?'<button class="btn ghost" id="remove-plan">Удалить из планов</button>':''}</div>`;document.querySelectorAll('[data-pdate]').forEach(x=>x.onclick=()=>$('custom-date').value=x.dataset.pdate);$('add-plan').onclick=()=>{const date=$('custom-date').value;if(!date)return toast('Выбери дату');changeTracker(item.id,{status:'planned',planned_date:date},()=>{state.selectedDate=date;save();close();toast('Добавлено в планы')})};$('remove-plan')?.addEventListener('click',()=>{changeTracker(item.id,{status:'saved'},()=>{close();toast('План удалён')})});open('plan-modal')}
     function filters(){const groups={Время:['До 15 минут','До часа','Весь день'],Место:['Дома','Вне дома'],Компания:['Один','Вдвоём','С друзьями'],Бюджет:['Бесплатно','До 1 000 ₽']};$('filters-content').innerHTML=`<div class="filters">${Object.entries(groups).map(([g,vs])=>`<div class="filter-group"><h3>${g}</h3><div class="chips">${vs.map(v=>`<button class="chip ${state.filters[g]===v?'selected':''}" data-fg="${esc(g)}" data-fv="${esc(v)}">${esc(v)}</button>`).join('')}</div></div>`).join('')}<div class="actions"><button class="btn link" id="reset">Сбросить</button><button class="btn primary" id="apply">Подобрать идею</button></div><p class="hint">Подбор идёт по смыслу из доступных сохранений, без точного обещания времени или бюджета.</p></div>`;document.querySelectorAll('[data-fg]').forEach(x=>x.onclick=()=>{state.filters[x.dataset.fg]=state.filters[x.dataset.fg]===x.dataset.fv?'':x.dataset.fv;filters()});$('reset').onclick=()=>{state.filters={};save();filters()};$('apply').onclick=()=>{const values=Object.values(state.filters).filter(Boolean),query=values.length?`Чем заняться ${values.join(' ').toLowerCase()}`:'Чем заняться сегодня вечером';close();current='find';render();runSearch(query)}}
-    async function processVideo(){const file=$('video').files[0],url=$('url').value.trim();if(!file&&!url)return status('Выбери видео или вставь ссылку на Reels',true);const data=new FormData();if(file)data.append('video',file);if(url)data.append('url',url);$('save-btn').disabled=true;status('Видео добавлено в очередь…');try{const response=await fetch('/api/process',{method:'POST',headers:headers(),body:data}),job=await response.json();if(!response.ok)throw Error(job.error);let result;while(true){await new Promise(r=>setTimeout(r,1400));const check=await fetch(`/api/jobs/${encodeURIComponent(job.job_id)}`,{headers:headers()}),data=await check.json();if(!check.ok)throw Error(data.error);status(data.message||'Обрабатываю…');if(data.status==='done'){result=data.result;break}if(data.status==='error')throw Error(data.message)}const item=addItem(result);state.results=[item];save();status('');current='find';render();toast('Видео сохранено')}catch(e){status(e.message||'Не получилось обработать видео',true)}finally{$('save-btn').disabled=false}}
-    async function runSearch(query){const text=String(query||'').trim();if(!text)return status('Напиши, что хочешь найти',true);state.query=text;save();renderFind();$('search-btn').disabled=true;status('Ищу подходящие сохранёнки…');try{const response=await fetch('/api/search',{method:'POST',headers:{...headers(),'Content-Type':'application/json'},body:JSON.stringify({query:text})}),data=await response.json();if(!response.ok)throw Error(data.error);state.results=(data.results||[]).map(x=>addItem(x,'search'));save();renderFind();if(!state.results.length)status('Ничего подходящего не нашёл. Попробуй изменить запрос 🥺')}catch(e){status(e.message||'Не получилось выполнить поиск',true)}finally{$('search-btn')?.removeAttribute('disabled')}}
-    function markDone(id){state.done[id]=Array.from(new Set([...(state.done[id]||[]),today()]));delete state.plans[id];save();render();toast('Идея воплощена ✨')} function undo(id){delete state.done[id];save();render();toast('Выполнение отменено')} function next(){const i=state.items.findIndex(x=>!done(x.id));if(i>=0){state.items.push(state.items.splice(i,1)[0]);save();render()}}
-    document.addEventListener('click',e=>{const go=e.target.closest('[data-go]');if(go){current=go.dataset.go;render();return}const action=e.target.closest('[data-action]');if(action){const item=state.items.find(x=>x.id===action.dataset.id);if(action.dataset.action==='next')return next();if(!item)return;if(action.dataset.action==='plan')planModal(item);if(action.dataset.action==='done')markDone(item.id);if(action.dataset.action==='undo')undo(item.id)}if(e.target.closest('[data-filters]')){filters();open('filters-modal')}if(e.target.closest('[data-close]')||e.target.classList.contains('modal'))close()});document.querySelectorAll('.nav-item').forEach(x=>x.onclick=()=>{current=x.dataset.go;render()});tg?.BackButton?.onClick(()=>{if(document.querySelector('.modal.open'))close();else{current='today';render();tg.BackButton.hide()}});render();
+    async function processVideo(){
+      const url=$('url').value.trim(), button=$('save-btn');
+      if(!url)return status('Вставь ссылку на Reels',true);
+      button.disabled=true;
+      status('Видео добавлено в очередь…');
+      try{
+        const body=new FormData();
+        body.append('url',url);
+        const job=await api('/api/process',{method:'POST',body});
+        while(true){
+          await new Promise(resolve=>setTimeout(resolve,1400));
+          const data=await api(`/api/jobs/${encodeURIComponent(job.job_id)}`);
+          status(data.message||'Обрабатываю…');
+          if(data.status==='error')throw Error(data.message);
+          if(data.status==='done'){
+            revision++;
+            state.results=[state.items.find(item=>item.id===data.result.id)||registerItem(data.result)];
+            current='find';render();toast('Видео сохранено');
+            break;
+          }
+        }
+      }catch(error){status(error.message,true)}
+      finally{button.disabled=false}
+    }
+
+    async function runSearch(query){
+      const text=String(query||'').trim();
+      if(!text)return status('Напиши, что хочешь найти',true);
+      state.query=text;save();renderFind();
+      $('search-btn').disabled=true;status('Ищу подходящие сохранёнки…');
+      try{
+        const data=await api('/api/search',{
+          method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:text}),
+        });
+        state.results=data.results.map(item=>state.items.find(existing=>existing.id===item.id)||registerItem(item));
+        renderFind();
+        if(!state.results.length)status('Ничего подходящего не нашёл. Попробуй изменить запрос 🥺');
+      }catch(error){status(error.message,true)}
+      finally{$('search-btn')?.removeAttribute('disabled')}
+    }
+
+    function markDone(id){changeTracker(id,{status:'done',completed_date:today()},()=>toast('Идея воплощена ✨'))}
+    function undo(id){changeTracker(id,{status:'saved'},()=>toast('Выполнение отменено'))}
+    function next(){const i=state.items.findIndex(x=>!done(x.id));if(i>=0){state.items.push(state.items.splice(i,1)[0]);render()}}
+    document.addEventListener('click',e=>{const go=e.target.closest('[data-go]');if(go){current=go.dataset.go;render();return}const action=e.target.closest('[data-action]');if(action){const item=state.items.find(x=>x.id===action.dataset.id);if(action.dataset.action==='next')return next();if(!item)return;if(action.dataset.action==='plan')planModal(item);if(action.dataset.action==='done')markDone(item.id);if(action.dataset.action==='undo')undo(item.id);if(action.dataset.action==='original')sendOriginal(item.id,action)}if(e.target.closest('[data-filters]')){filters();open('filters-modal')}if(e.target.closest('[data-close]')||e.target.classList.contains('modal'))close()});document.querySelectorAll('.nav-item').forEach(x=>x.onclick=()=>{current=x.dataset.go;render()});tg?.BackButton?.onClick(()=>{if(document.querySelector('.modal.open'))close();else{current='today';render();tg.BackButton.hide()}});render();
+    openSession();
+    document.addEventListener('visibilitychange',()=>{
+      if(storageKey&&document.visibilityState==='visible')refreshSaves().catch(error=>toast(error.message));
+    });
   </script>
 </body>
 </html>

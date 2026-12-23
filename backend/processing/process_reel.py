@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yt_dlp
@@ -24,6 +24,10 @@ from backend.storage.yandex_storage import JsonStore
 from backend.processing.adaptive_frames import extract_frames_adaptive
 
 
+ANALYSIS_SCHEMA_VERSION = 1
+ANALYSIS_PIPELINE_VERSION = 1
+ANALYSIS_PROMPT_VERSION = 1
+ANALYSIS_PROVIDER = "ollama"
 QWEN_MODEL = "qwen3-vl:4b-instruct"
 WHISPER_MODEL = "mlx-community/whisper-small-mlx"
 
@@ -505,6 +509,14 @@ def _analyze_video(video_path, temp_dir, metadata):
         "transcript": transcript,
         "frame_timestamps": timestamps,
         "analysis": analysis_data,
+        "analysis_metadata": {
+            "schema_version": ANALYSIS_SCHEMA_VERSION,
+            "pipeline_version": ANALYSIS_PIPELINE_VERSION,
+            "prompt_version": ANALYSIS_PROMPT_VERSION,
+            "provider": ANALYSIS_PROVIDER,
+            "model": QWEN_MODEL,
+            "analyzed_at": datetime.now(timezone.utc).isoformat(),
+        },
         "qwen_time_seconds": round(qwen_time, 2),
     }
 
