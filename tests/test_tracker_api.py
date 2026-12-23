@@ -63,6 +63,7 @@ def run_tracker_update(root, date, started, release, queue):
 class TrackerApiTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
+        stack.enter_context(patch.dict(os.environ, {"ALIVE_VIDEO_ANALYZER": "qwen", "ALIVE_EMBEDDING_MODEL": "e5"}))
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         stack.enter_context(patch.object(yandex_storage, "LOCAL_RESULTS_DIR", self.root))
@@ -270,7 +271,7 @@ class TrackerApiTests(unittest.TestCase):
         self.seed_private()
         self.seed_private(file_id="web_deleted", content_id=old_id)
         with patch.object(mini_app, "retrieve_candidates", return_value=[]), patch.object(
-            mini_app, "rerank_candidates", return_value=[{"id": REEL_ID}, {"id": PRIVATE_ID}, {"id": old_id}],
+            mini_app, "rank_search_results", return_value=([{"id": REEL_ID}, {"id": PRIVATE_ID}, {"id": old_id}], None),
         ):
             response = self.client.post("/api/search", headers=self.headers, json={"query": "суп"})
         link, telegram, unavailable = response.json["results"]

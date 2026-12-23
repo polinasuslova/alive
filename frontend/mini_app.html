@@ -42,7 +42,7 @@
     const initData=tg?.initData||'', $=id=>document.getElementById(id);
     let user=null, storageKey=null;
     const pending=new Set();
-    let revision=0, refreshSequence=0;
+    let revision=0, refreshSequence=0, searchNotice='', searchComplete=false;
 
     async function api(path, options={}){
       const response=await fetch(path,{...options,headers:{
@@ -155,7 +155,13 @@
     function card(item,compact=false){if(compact)return `<div class="compact"><div class="compact-main"><div class="compact-title">${esc(item.title)}</div><div class="compact-date">${plan(item.id)?`План: ${esc(shortDate(plan(item.id)))}`:'Идея'}</div></div>${actions(item)}</div>`;return `<article class="card">${cover(item)}<div class="eyebrow" style="margin-top:14px">${done(item.id)?'Выполнено':plan(item.id)?`План · ${esc(dateLabel(plan(item.id)))}`:'Идея'}</div><h3 class="card-title">${esc(item.title)}</h3>${item.summary?`<p class="card-summary">${esc(item.summary)}</p>`:''}${actions(item)}</article>`}
     function render(){document.documentElement.dataset.theme=tg?.colorScheme==='dark'?'dark':'light';document.querySelectorAll('.screen').forEach(x=>x.classList.toggle('active',x.dataset.screen===current));document.querySelectorAll('.nav-item').forEach(x=>x.classList.toggle('active',x.dataset.go===current));renderToday();renderFind();renderAdd();renderCalendar();renderProfile()}
     function renderToday(){const name=user?.first_name?`, ${esc(user.first_name)}`:'', ideas=state.items.filter(i=>!done(i.id)), idea=ideas[0], plans=plansOn(today()).concat(plansOn(localISO(Date.now()+86400000)));$('today-screen').innerHTML=`<div class="head"><div><h1>Сегодня</h1><p class="hello">Рада видеть${name} ✨</p></div><span class="eyebrow">Alive</span></div><div class="stack">${idea?`<article class="card hero">${cover(idea)}<div class="hero-copy"><div class="eyebrow">Идея дня${idea.saved_at?` · сохранено ${esc(dateLabel(idea.saved_at.slice(0,10)))}`: ''}</div><h2 class="card-title">${esc(idea.title)}</h2>${idea.summary?`<p class="card-summary">${esc(idea.summary)}</p>`:''}${actions(idea)}${ideas.length>1?'<button class="btn link" data-action="next">Другая идея →</button>':''}</div></article>`:empty('Что попробуем сегодня?','Добавь первое видео или найди идею в своих сохранёнках.','<button class="btn primary" data-go="add">Добавить видео</button><button class="btn ghost" data-go="find">Найти идею</button>')}<button class="btn primary" data-filters>Чем заняться?</button><section class="card"><div class="head" style="margin:0"><div><h2>На этой неделе</h2><p class="muted">Ближайшие планы и идеи</p></div><button class="btn link" data-go="calendar">Календарь →</button></div>${plans.length?`<div class="list">${plans.slice(0,3).map(i=>card(i,true)).join('')}</div>`:'<div class="empty">Пока нет планов. Запланируй идею на карточке.</div>'}</section><button class="soft" data-go="profile" style="width:100%;text-align:left;border:0"><strong>♧ Твой сад</strong><span class="muted"> · ${totalDone()} выполненных идей</span></button></div>`}
-    function renderFind(){const results=state.results.length?state.results.map(card).join(''):state.query?empty('Ничего подходящего не нашёл','Попробуй изменить запрос 🥺'):'';$('find-screen').innerHTML=`<div class="head"><div><h1>Найти идею</h1><p class="hello">Подбор по смыслу из твоих сохранёнок.</p></div></div><div class="stack"><section class="card form"><textarea id="query" placeholder="Чем бы заняться сегодня вечером?">${esc(state.query)}</textarea><div class="actions"><button class="btn primary" id="search-btn">⌕ Найти</button><button class="btn ghost" data-filters>Чем заняться?</button></div></section><div id="status"></div><div class="results">${results}</div></div>`;$('query').addEventListener('input',e=>{state.query=e.target.value;save()});$('search-btn').addEventListener('click',()=>runSearch(state.query))}
+    function renderFind(){
+      const results=state.results.length ? state.results.map(card).join('') :
+        searchComplete&&!searchNotice ? empty('Ничего подходящего не нашёл','Попробуй изменить запрос 🥺') : '';
+      $('find-screen').innerHTML=`<div class="head"><div><h1>Найти идею</h1><p class="hello">Подбор по смыслу из твоих сохранёнок.</p></div></div><div class="stack"><section class="card form"><textarea id="query" maxlength="4000" placeholder="Чем бы заняться сегодня вечером?">${esc(state.query)}</textarea><div class="actions"><button class="btn primary" id="search-btn">⌕ Найти</button><button class="btn ghost" data-filters>Чем заняться?</button></div></section><div id="status" role="status">${esc(searchNotice)}</div><div class="results">${results}</div></div>`;
+      $('query').addEventListener('input',e=>{state.query=e.target.value;save()});
+      $('search-btn').addEventListener('click',()=>runSearch(state.query));
+    }
     function renderAdd(){
       $('add-screen').innerHTML=`<div class="head"><div><h1>Добавить</h1><p class="hello">Вставь ссылку на Instagram Reels или отправь видеофайл боту Alive в личном чате.</p></div></div><section class="card form"><input id="url" type="url" placeholder="https://www.instagram.com/reel/"><button class="btn primary" id="save-btn">Сохранить</button><div id="status"></div></section><div class="results"></div>`;
       $('save-btn').addEventListener('click',processVideo);
@@ -183,6 +189,7 @@
           if(data.status==='error')throw Error(data.message);
           if(data.status==='done'){
             revision++;
+            searchNotice='';searchComplete=false;
             state.results=[state.items.find(item=>item.id===data.result.id)||registerItem(data.result)];
             current='find';render();toast('Видео сохранено');
             break;
@@ -195,15 +202,15 @@
     async function runSearch(query){
       const text=String(query||'').trim();
       if(!text)return status('Напиши, что хочешь найти',true);
-      state.query=text;save();renderFind();
+      state.query=text;state.results=[];searchNotice='';searchComplete=false;save();renderFind();
       $('search-btn').disabled=true;status('Ищу подходящие сохранёнки…');
       try{
         const data=await api('/api/search',{
           method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:text}),
         });
         state.results=data.results.map(item=>state.items.find(existing=>existing.id===item.id)||registerItem(item));
+        searchNotice=data.message||'';searchComplete=true;
         renderFind();
-        if(!state.results.length)status('Ничего подходящего не нашёл. Попробуй изменить запрос 🥺');
       }catch(error){status(error.message,true)}
       finally{$('search-btn')?.removeAttribute('disabled')}
     }

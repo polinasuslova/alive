@@ -1,0 +1,14 @@
+[
+  {"id":"title_ramen","category":"название и место","query":"Где поесть сырный рамен в Москве?","relevance":null},
+  {"id":"title_jpan","category":"название","query":"В какой подборке московских ресторанов упоминается J'Pan?","relevance":null},
+  {"id":"title_bunin","category":"название","query":"Где была книга Бунина «Жизнь Арсеньева»?","relevance":null},
+  {"id":"title_dovlatov","category":"название","query":"Подборка книг Довлатова","relevance":null},
+  {"id":"ingredients_tea","category":"ингредиенты","query":"Рецепт чая с яблоками и корицей","relevance":null},
+  {"id":"ingredients_sencha","category":"ингредиенты","query":"Как заварить фруктовый чай на сенче с апельсином и мёдом?","relevance":null},
+  {"id":"topic_books","category":"тематика","query":"Новые книги для чтения из русской классики","relevance":null},
+  {"id":"topic_hair","category":"тематика","query":"Как собрать волнистые волосы в пучок?","relevance":null},
+  {"id":"context_autumn","category":"ситуация","query":"Что приготовить прохладным осенним вечером?","relevance":null},
+  {"id":"context_date","category":"ситуация","query":"Куда сходить вечером с парнем?","relevance":null},
+  {"id":"negative_bike","category":"без релевантных","query":"Как заменить камеру на заднем колесе велосипеда?","relevance":null},
+  {"id":"negative_sql","category":"без релевантных","query":"Как восстановить резервную копию базы SQLite?","relevance":null}
+]

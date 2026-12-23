@@ -18,8 +18,9 @@ import requests
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request, send_from_directory
 
-from backend.processing.process_reel import process_reel
-from backend.search.search import build_index, rerank_candidates, retrieve_candidates
+from backend.processing.process_reel import VideoProcessingError, process_reel
+from backend.search.embedding_service import SearchEmbeddingError, selected_model
+from backend.search.search import build_index, rank_search_results, retrieve_candidates
 from backend.storage.saves import (
     TRACKER_DEFAULTS, TrackerValidationError, instagram_identity, load_user_save,
     load_user_saves, update_tracker,
@@ -156,7 +157,8 @@ def _run_processing(job_id: str, *, user_id: str, reel_url: str) -> None:
         _set_job(job_id, status="done", message="Готово", result=_save_view(result))
     except Exception as error:
         app.logger.warning("Mini App Reel processing failed (%s)", type(error).__name__)
-        _set_job(job_id, status="error", message="Не получилось обработать ролик. Проверь ссылку.")
+        message = str(error) if isinstance(error, VideoProcessingError) else "Не получилось обработать ролик. Проверь ссылку."
+        _set_job(job_id, status="error", message=message)
 
 
 @app.get("/")
@@ -271,19 +273,33 @@ def search(user):
     query = payload.get("query") if isinstance(payload, dict) else None
     if not isinstance(query, str) or not query.strip():
         return jsonify({"error": "Напиши, что хочешь найти"}), 400
+    query = query.strip()
+    if len(query) > 4000:
+        return jsonify({"error": "Сократи запрос до 4000 символов"}), 400
     try:
-        saves = load_user_saves(JsonStore.from_env(), _user_key(user))
+        store = JsonStore.from_env()
+        user_id = _user_key(user)
+        saves = load_user_saves(store, user_id)
+        model = selected_model()
         try:
-            indexed_saves, matrix = build_index(saves)
+            indexed_saves, matrix = build_index(saves, model=model)
         except ValueError:
-            return jsonify({"results": [], "message": "Пока нет сохранённых видео"})
-        candidates = retrieve_candidates(query.strip(), indexed_saves, matrix, top_k=10)
-        results = rerank_candidates(query.strip(), candidates, max_results=3)
+            return jsonify({"results": [], "search_mode": "empty_library", "message": "Пока нет сохранённых видео"})
+        candidates = retrieve_candidates(
+            query, indexed_saves, matrix, top_k=10, model=model, root=store.local_root, user_id=user_id,
+        )
+        results, notice = rank_search_results(query, candidates, root=store.local_root, user_id=user_id)
+    except SearchEmbeddingError as error:
+        return jsonify({"error": str(error)}), 503
     except Exception as error:
         app.logger.warning("Mini App search failed (%s)", type(error).__name__)
         return jsonify({"error": "Не получилось выполнить поиск"}), 500
     by_id = {save["_save_id"]: save for save in indexed_saves}
-    return jsonify({"results": [_save_view(by_id[item["id"]]) for item in results]})
+    return jsonify({
+        "results": [_save_view(by_id[item["id"]]) for item in results],
+        "search_mode": "simplified" if notice else "reranked",
+        **({"message": notice} if notice else {}),
+    })
 
 
 if __name__ == "__main__":

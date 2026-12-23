@@ -19,6 +19,23 @@ service-account*.json
 /downloads/
 /processed/
 /results/
+/artifacts/
+/data/
+/backups/
+/users/
+/content/
+/saves/
+/cache/
+/owners.json
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+.embedding-cache/
+.locks/
+rerank_cache/
+.gemini-quota*
 .gradio/
 
 # Python and environments
@@ -28,6 +45,7 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .venv/
+.venv-*/
 venv/
 env/
 ENV/

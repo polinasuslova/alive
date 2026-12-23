@@ -1,0 +1,2 @@
+-r requirements-api.txt
+# Tests use unittest. E5 experiments optionally need sentence-transformers.

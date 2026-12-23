@@ -5,9 +5,8 @@
 - Windows 10/11 и PowerShell.
 - Git: <https://git-scm.com/download/win>
 - Python 3.13: <https://www.python.org/downloads/windows/>. При установке включите **Add Python to PATH**.
-- Ollama: <https://ollama.com/download/windows>
 - FFmpeg: <https://www.gyan.dev/ffmpeg/builds/>
-- Tesseract OCR: <https://github.com/UB-Mannheim/tesseract/wiki>
+- API-ключ Gemini.
 - Аккаунт ngrok: <https://dashboard.ngrok.com/signup>
 
 После установки проверьте команды:
@@ -17,8 +16,6 @@ git --version
 py --version
 ffmpeg -version
 ffprobe -version
-tesseract --version
-ollama --version
 ```
 
 Если команда не найдена, перезапустите PowerShell после установки программы.
@@ -39,7 +36,7 @@ py -3.13 -m venv .venv
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install -r requirements-api.txt
 ```
 
 При каждом новом запуске проекта сначала выполняйте:
@@ -49,25 +46,7 @@ cd путь\к\alive
 .\.venv\Scripts\Activate.ps1
 ```
 
-## 4. Установить и запустить модели Ollama
-
-В отдельном окне PowerShell выполните:
-
-```powershell
-ollama pull qwen3-vl:4b-instruct
-ollama pull qwen3:4b-instruct
-ollama serve
-```
-
-Если Ollama уже запущена, сообщение о занятом порте можно проигнорировать. Проверьте модели:
-
-```powershell
-ollama list
-```
-
-При первом запуске дополнительно автоматически загрузится модель эмбеддингов `intfloat/multilingual-e5-small`. Это может занять несколько минут.
-
-## 5. Заполнить `.env`
+## 4. Заполнить `.env`
 
 В корне проекта выполните:
 
@@ -81,6 +60,7 @@ notepad .env
 ```dotenv
 YANDEX_DISK_TOKEN=токен_Яндекс_Диска
 TELEGRAM_BOT_TOKEN=токен_от_BotFather
+GEMINI_API_KEY=ключ_Gemini
 MINI_APP_URL=
 MINI_APP_DEV_MODE=0
 ```
@@ -92,7 +72,7 @@ MINI_APP_DEV_MODE=0
 
 Файл `.env` нельзя добавлять в Git и отправлять другим людям.
 
-## 6. Запустить Mini App
+## 5. Запустить Mini App
 
 Откройте **первое** окно PowerShell в папке проекта:
 
@@ -104,7 +84,7 @@ python -m frontend.mini_app
 
 Окно не закрывайте. Локальный адрес приложения: `http://127.0.0.1:8080`.
 
-## 7. Сделать приложение доступным Telegram через ngrok
+## 6. Сделать приложение доступным Telegram через ngrok
 
 Установите ngrok с <https://ngrok.com/download/windows> и добавьте токен из раздела [Your Authtoken](https://dashboard.ngrok.com/get-started/your-authtoken):
 
@@ -132,7 +112,7 @@ MINI_APP_URL=https://example-name.ngrok-free.dev
 
 Окно ngrok не закрывайте. На бесплатном тарифе адрес может измениться после перезапуска — тогда его нужно снова записать в `.env`.
 
-## 8. Запустить Telegram-бота
+## 7. Запустить Telegram-бота
 
 Откройте **третье** окно PowerShell:
 
@@ -144,7 +124,7 @@ python -m frontend.telegram_bot
 
 Если бот уже запущен в другом окне, сначала остановите старый процесс сочетанием `Ctrl+C`. Одновременно должен работать только один экземпляр бота.
 
-## 9. Проверить работу
+## 8. Проверить работу
 
 1. Откройте в браузере HTTPS-адрес из ngrok — должна открыться страница Alive.
 2. Откройте своего бота в Telegram.
@@ -153,26 +133,21 @@ python -m frontend.telegram_bot
 5. Вставьте ссылку на Instagram Reels в Mini App или отправьте видеофайл боту в личном чате.
 6. В Mini App введите запрос для поиска. Карточка откроет исходную ссылку или предложит получить видео в чате с ботом.
 
-## 10. Что должно быть запущено одновременно
+## 9. Что должно быть запущено одновременно
 
-Для работы пользователей нужны четыре процесса:
+Для запуска через туннель нужны три процесса.
 
-1. Ollama.
-2. Mini App: `python -m frontend.mini_app`.
-3. ngrok: `ngrok http 8080`.
-4. Telegram-бот: `python -m frontend.telegram_bot`.
+1. Mini App — `python -m frontend.mini_app`.
+2. ngrok — `ngrok http 8080`.
+3. Telegram-бот — `python -m frontend.telegram_bot`.
 
 Все пользователи работают через один запущенный компьютер, но сохранённые видео разделяются по Telegram-пользователям.
 
 ## Частые проблемы
 
-### «Не удалось подключиться к Ollama»
+### Mini App показывает упрощённый поиск
 
-Запустите Ollama или выполните в отдельном окне:
-
-```powershell
-ollama serve
-```
+Карточки в этом режиме отобраны по cosine similarity. Проверьте доступность Gemini, настройку ключа и квоты. Если ключа или квоты не хватает уже для построения вектора запроса, поиск покажет ошибку.
 
 ### Mini App не открывается в Telegram
 
@@ -180,7 +155,7 @@ ollama serve
 
 ### Видео долго обрабатывается
 
-Первый запуск медленнее из-за загрузки моделей. Также обработка выполняется последовательно: сообщение «Видео добавлено в очередь» означает, что ролик ждёт своей очереди.
+Mini App отправляет ролики на обработку последовательно. Сообщение «Видео добавлено в очередь» означает, что ролик ещё ждёт обработки.
 
 ### Нужно проверить страницу в обычном браузере
 

@@ -6,7 +6,6 @@ Run with: python -m frontend.telegram_bot
 import asyncio
 import logging
 import os
-import tempfile
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -20,7 +19,9 @@ from telegram import (
 )
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from backend.processing.process_reel import find_telegram_save, process_reel, process_uploaded_video
+from backend.processing.process_reel import (
+    VideoProcessingError, find_telegram_save, process_reel, process_uploaded_video, temporary_video_directory,
+)
 from backend.storage.saves import instagram_identity
 
 
@@ -77,9 +78,9 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await message.reply_video(file_id, caption="Видео уже в сохранёнках")
             return
 
-        with tempfile.TemporaryDirectory() as directory:
+        with temporary_video_directory() as directory:
             suffix = Path(getattr(media, "file_name", None) or "video.mp4").suffix or ".mp4"
-            path = Path(directory) / f"video{suffix}"
+            path = directory / f"video{suffix}"
             status = await message.reply_text("Смотрю ролик и готовлю описание…")
             telegram_file = await context.bot.get_file(media.file_id)
             await telegram_file.download_to_drive(custom_path=path)
@@ -95,7 +96,8 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status.edit_text(f"{result['analysis']['title']}\n{result['analysis']['summary']}"[:4096])
     except Exception as error:
         logger.warning("Ошибка обработки Telegram-видео (%s)", type(error).__name__)
-        await message.reply_text("Не получилось обработать видео. Попробуй ещё раз.")
+        error_text = str(error) if isinstance(error, VideoProcessingError) else "Не получилось обработать видео. Попробуй ещё раз."
+        await message.reply_text(error_text)
 
 
 async def handle_reel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -111,7 +113,8 @@ async def handle_reel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status.edit_text(f"{result['analysis']['title']}\n{result['analysis']['summary']}"[:4096])
     except Exception as error:
         logger.warning("Ошибка обработки Reels (%s)", type(error).__name__)
-        await status.edit_text("Не получилось обработать ролик. Проверь ссылку и попробуй ещё раз.")
+        error_text = str(error) if isinstance(error, VideoProcessingError) else "Не получилось обработать ролик. Проверь ссылку и попробуй ещё раз."
+        await status.edit_text(error_text)
 
 
 async def reset_menu_button(application: Application) -> None:

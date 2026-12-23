@@ -38,6 +38,8 @@ ANALYSIS = {
 
 def _process_worker(root, user_id, entered, release, started, finishing, results):
     os.environ["YANDEX_DISK_TOKEN"] = ""
+    os.environ["ALIVE_VIDEO_ANALYZER"] = "qwen"
+    os.environ["ALIVE_EMBEDDING_MODEL"] = "e5"
     yandex_storage.LOCAL_RESULTS_DIR = Path(root)
     started.set()
 
@@ -63,6 +65,7 @@ def _process_worker(root, user_id, entered, release, started, finishing, results
 class LocalIntegrationTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
+        stack.enter_context(patch.dict(os.environ, {"ALIVE_VIDEO_ANALYZER": "qwen", "ALIVE_EMBEDDING_MODEL": "e5"}))
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         stack.enter_context(patch.object(yandex_storage, "LOCAL_RESULTS_DIR", self.root))

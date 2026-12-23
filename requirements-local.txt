@@ -1,0 +1,7 @@
+# Optional local Qwen analysis and search, E5 embeddings and Gradio prototypes.
+gradio==6.32.0
+mlx-whisper==0.4.3; platform_system == 'Darwin' and platform_machine == 'arm64'
+ollama==0.6.3
+opencv-python==5.1.0.95
+pytesseract==0.3.13
+sentence-transformers==6.3.0

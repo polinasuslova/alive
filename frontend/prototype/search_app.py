@@ -3,7 +3,7 @@ import gradio as gr
 from backend.search.search import (
     load_search_data,
     retrieve_candidates,
-    rerank_candidates,
+    rank_search_results,
 )
 
 
@@ -36,11 +36,7 @@ def search_alive(query, *, saves, matrix):
             "отвечают твоему запросу."
         )
 
-        results = rerank_candidates(
-            query,
-            candidates,
-            max_results=3,
-        )
+        results, notice = rank_search_results(query, candidates)
 
     except Exception as error:
         print(f"Ошибка поиска: {error}", flush=True)
@@ -51,6 +47,9 @@ def search_alive(query, *, saves, matrix):
     print("Поиск завершён", flush=True)
 
     if not results:
+        if notice:
+            yield notice
+            return
         yield (
             "### Пока ничего не нашлось 🥺\n\n"
             "Попробуй немного изменить запрос."
@@ -58,6 +57,8 @@ def search_alive(query, *, saves, matrix):
         return
 
     output = ["### ✨ Вот что мы нашли для тебя!"]
+    if notice:
+        output.append(notice)
 
     for i, result in enumerate(results, start=1):
         title = result.get("title") or "Без названия"

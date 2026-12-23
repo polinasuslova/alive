@@ -112,7 +112,7 @@ def _resolve_save(store, user_id, content_id: str, save: dict) -> dict | None:
     if save.get("content_path") != reference:
         return None
     content = store.read(reference)
-    if content is None:
+    if content is None or content.get("embedding_pending"):
         return None
     if content.get("content_id") != content_id or content.get("source") != save["source"]:
         return None
@@ -139,7 +139,7 @@ def load_user_saves(store, user_id) -> list[dict]:
     return saves
 
 
-def save_content(store, user_id, content_id, source, url, analyze, **metadata):
+def save_content(store, user_id, content_id, source, url, analyze, *, complete_analysis=None, **metadata):
     path = save_path(user_id, content_id)
     reference = content_path(user_id, content_id, source)
     with content_lock(store, reference):
@@ -153,6 +153,12 @@ def save_content(store, user_id, content_id, source, url, analyze, **metadata):
                 raise RuntimeError("Не удалось прочитать записанный анализ")
         if content.get("content_id") != content_id or content.get("source") != source:
             raise ValueError("Анализ не соответствует сохранению")
+        if content.get("embedding_pending"):
+            if complete_analysis is None:
+                raise RuntimeError("Анализ ожидает embedding")
+            completed = complete_analysis(content)
+            store.replace(reference, completed)
+            content = completed
         analysis = content["analysis"]
         if save is None:
             save = make_save(

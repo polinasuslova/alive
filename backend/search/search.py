@@ -1,16 +1,26 @@
 
+import asyncio
 import json
+import logging
+import os
+import time
 from typing import Literal
 
 import numpy as np
-from ollama import chat
 from pydantic import BaseModel
 
-from backend.search.embeddings import make_query_embedding, MODEL_NAME
-from backend.storage.yandex_storage import load_all_saves
+from backend.processing.gemini_quota import SharedGeminiQuota
+from backend.processing.gemini_video import ExperimentError, HttpCounter
+from backend.search import flash_lite_reranker as flash
+from backend.search.embedding_core import DIMENSIONS
+from backend.search.embedding_service import SearchEmbeddingError, make_vector, selected_model, stored_vector
+from backend.storage.saves import user_folder
+from backend.storage.yandex_storage import LOCAL_RESULTS_DIR, JsonStore, load_all_saves
 
 
 QWEN_MODEL = "qwen3:4b-instruct"
+SIMPLIFIED_SEARCH_MESSAGE = "Упрощённый поиск. Показываем сохранёнки по смысловому сходству."
+logger = logging.getLogger(__name__)
 
 
 class CandidateAssessment(BaseModel):
@@ -22,60 +32,25 @@ class RerankResult(BaseModel):
     assessments: list[CandidateAssessment]
 
 
-def build_index(saves):
-    valid_saves = []
-    vectors = []
-
-    for save in saves:
-        analysis = save.get("analysis", {})
-        embedding = analysis.get("embedding", {})
-
-        if embedding.get("model") != MODEL_NAME:
-            continue
-
-        vector = np.asarray(
-            embedding.get("vector", []),
-            dtype=np.float32,
+def build_index(saves, *, model=None):
+    if not saves:
+        raise ValueError("Нет сохранённых видео")
+    model = model or selected_model()
+    vectors = [stored_vector(save, model) for save in saves]
+    missing = sum(vector is None for vector in vectors)
+    if missing:
+        raise SearchEmbeddingError(
+            f"Поиск временно недоступен: {missing} из {len(saves)} сохранений требуют совместимый вектор."
         )
-
-        if vector.shape != (384,):
-            continue
-
-        norm = np.linalg.norm(vector)
-
-        if not np.isfinite(norm) or norm == 0:
-            continue
-
-        valid_saves.append(save)
-        vectors.append(vector / norm)
-
-    if not vectors:
-        raise ValueError(
-            "Нет сохранёнок с подходящими embeddings"
-        )
-
-    matrix = np.stack(vectors)
-
-    return valid_saves, matrix
+    return saves, np.stack(vectors)
 
 
-def retrieve_candidates(
-    query: str,
-    saves: list[dict],
-    matrix: np.ndarray,
-    top_k: int = 10,
-):
-    query_vector = np.asarray(
-        make_query_embedding(query),
-        dtype=np.float32,
-    )
-
-    norm = np.linalg.norm(query_vector)
-
-    if not np.isfinite(norm) or norm == 0:
-        raise ValueError("Некорректный embedding запроса")
-
-    query_vector = query_vector / norm
+def retrieve_candidates(query, saves, matrix, top_k=10, *, model=None, root=LOCAL_RESULTS_DIR, user_id="legacy"):
+    model = model or selected_model()
+    # Protect callers that re-use an index after switching the configured model.
+    if matrix.shape != (len(saves), DIMENSIONS[model]) or any(stored_vector(save, model) is None for save in saves):
+        raise SearchEmbeddingError("Индекс и запрос используют несовместимые embeddings.")
+    query_vector, _ = make_vector(query, model=model, role="query", root=root, scope=f"user-{user_id}")
 
     scores = matrix @ query_vector
 
@@ -95,7 +70,76 @@ def retrieve_candidates(
     return candidates
 
 
-def rerank_candidates(
+def _result(candidate):
+    save = candidate["save"]
+    return {
+        "id": candidate["id"],
+        "title": save["analysis"].get("title"),
+        "summary": save["analysis"].get("summary"),
+        "url": save.get("url"),
+    }
+
+
+def _flash_scores(query, candidates, root, user_id):
+    started = time.monotonic()
+    payload, ids = flash.prompt_input(query, [
+        {"id": candidate["id"], "analysis": candidate["save"]["analysis"]} for candidate in candidates
+    ])
+    cache = JsonStore(local_root=root)
+    path = f"{user_folder(user_id)}/rerank_cache/{flash.cache_key(payload)}.json"
+    try:
+        return flash.parse_reply(json.dumps(cache.read(path)), ids), ids
+    except (OSError, ValueError, ExperimentError):
+        pass
+
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        raise ExperimentError("invalid_credentials", "rerank")
+    quota = SharedGeminiQuota(root / ".gemini-quota.sqlite3", busy_timeout=.1)
+    with asyncio.Runner() as runner:
+        engine = flash.FlashLiteReranker(
+            None, runner, quota, max_requests=1, rpm=15,
+            deadline=flash.EXPERIMENT_DEADLINE, attempt_timeout=flash.EXPERIMENT_ATTEMPT_TIMEOUT,
+            retries=0, automatic_continuation=False,
+            client_factory=lambda: flash.create_reranker_client(
+                key, flash.EXPERIMENT_ATTEMPT_TIMEOUT, flash.DEFAULT_PROFILE, HttpCounter(),
+            ),
+        )
+        reply = engine.assess(
+            payload, ids, [], {"quota_wait_seconds": 0.0, "retry_backoff_seconds": 0.0}, started_at=started,
+        )
+    try:
+        cache.replace(path, reply)
+    except OSError as error:
+        logger.warning("Не удалось записать кэш реранкера (%s)", type(error).__name__)
+    return reply, ids
+
+
+def rank_search_results(query, candidates, *, root=LOCAL_RESULTS_DIR, user_id="legacy"):
+    """Return display results and an optional notice for cosine-only search."""
+    if not candidates:
+        return [], None
+    candidates = sorted(candidates, key=lambda candidate: candidate["similarity"], reverse=True)[:10]
+    provider = os.environ.get("ALIVE_SEARCH_RERANKER", "flash-lite").strip().lower()
+    try:
+        if provider == "qwen":
+            return rerank_candidates_qwen(query, candidates, max_results=5), None
+        if provider != "flash-lite":
+            raise ExperimentError("invalid_reranker_config", "rerank")
+        reply, ids = _flash_scores(query, candidates, root, user_id)
+        by_id = dict(zip(ids, candidates, strict=True))
+        return [_result(by_id[identity]) for identity in flash.selected_results(reply, ids, 1)], None
+    except Exception as error:
+        reason = error.reason if isinstance(error, ExperimentError) else type(error).__name__
+        logger.warning("Реранкинг недоступен (%s)", reason)
+        fallback = [candidate for candidate in candidates if candidate["similarity"] >= 0.60]
+        notice = SIMPLIFIED_SEARCH_MESSAGE if fallback else (
+            "Упрощённый поиск. Среди сохранёнок нет достаточно близких по смыслу."
+        )
+        return [_result(candidate) for candidate in fallback[:5]], notice
+
+
+def rerank_candidates_qwen(
     query: str,
     candidates: list[dict],
     max_results: int = 3,
@@ -122,6 +166,8 @@ def rerank_candidates(
                 "key_details", []
             ),
         })
+
+    from ollama import chat
 
     response = chat(
         model=QWEN_MODEL,
@@ -273,20 +319,7 @@ def rerank_candidates(
         reverse=True,
     )
 
-    results = []
-
-    for item in relevant_candidates[:max_results]:
-        candidate = item["candidate"]
-        save = candidate["save"]
-
-        results.append({
-            "id": candidate["id"],
-            "title": save["analysis"].get("title"),
-            "summary": save["analysis"].get("summary"),
-            "url": save.get("url"),
-        })
-
-    return results
+    return [_result(item["candidate"]) for item in relevant_candidates[:max_results]]
 
 
 def load_search_data(user_id="legacy"):
@@ -341,14 +374,13 @@ if __name__ == "__main__":
 
         print("\nЗапускаем LLM reranking...")
 
-        results = rerank_candidates(
-            query,
-            candidates,
-            max_results=3,
-        )
+        results, notice = rank_search_results(query, candidates)
+        if notice:
+            print(notice)
 
         if not results:
-            print("Подходящих сохранёнок не найдено.")
+            if not notice:
+                print("Подходящих сохранёнок не найдено.")
             continue
 
         print("\n✨ Вот что мы нашли для тебя!\n")

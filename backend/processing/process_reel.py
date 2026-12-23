@@ -1,19 +1,21 @@
 
 import hashlib
 import json
-import math
+import logging
+import os
 import shutil
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-import yt_dlp
-from ollama import chat, ResponseError
-from pydantic import BaseModel, Field, ValidationError
+from dotenv import load_dotenv
+from pydantic import ValidationError
 
 from backend.search.embeddings import make_embedding, MODEL_NAME
+from backend.search.embedding_service import SearchEmbeddingError, complete_content, embedding_identity, selected_model
 from backend.storage.saves import (
     instagram_identity,
     load_user_save,
@@ -21,29 +23,27 @@ from backend.storage.saves import (
     telegram_identity,
 )
 from backend.storage.yandex_storage import JsonStore
-from backend.processing.adaptive_frames import extract_frames_adaptive
+from backend.processing.analysis_contract import (
+    ANALYSIS_PROMPT_VERSION, ANALYSIS_SCHEMA_VERSION, ReelAnalysis, qwen_prompt,
+)
+from backend.processing.gemini_quota import SharedGeminiQuota
+from backend.processing.gemini_video import (
+    DEFAULT_MODEL, ExperimentError, GeminiVideoAnalyzer, CallStats, HttpCounter, VideoSettings, create_client,
+)
+from backend.processing.video_source import QuietDownloader, download_reel, get_duration
 
 
-ANALYSIS_SCHEMA_VERSION = 1
 ANALYSIS_PIPELINE_VERSION = 1
-ANALYSIS_PROMPT_VERSION = 1
 ANALYSIS_PROVIDER = "ollama"
 QWEN_MODEL = "qwen3-vl:4b-instruct"
 WHISPER_MODEL = "mlx-community/whisper-small-mlx"
 
 NUM_PREDICT = 2048
 MAX_ATTEMPTS = 2
-
-
-class ReelAnalysis(BaseModel):
-    title: str
-    category: str
-    summary: str
-    tags: list[str] = Field(max_length=12)
-    mentioned_items: list[str] = Field(max_length=15)
-    key_details: list[str] = Field(max_length=8)
-    suggested_action: str | None
-    search_text: str
+MAX_GEMINI_DURATION = 180
+GEMINI_MIME = {".mp4": "video/mp4", ".mov": "video/mov", ".webm": "video/webm"}
+ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+logger = logging.getLogger(__name__)
 
 
 class InvalidAnalysisJSONError(Exception):
@@ -74,73 +74,6 @@ def unique_strings(values):
             result.append(value)
 
     return result
-
-
-def download_reel(url, temp_dir):
-    options = {
-        "format": "b[ext=mp4]/b",
-        "outtmpl": str(temp_dir / "reel.%(ext)s"),
-        "noplaylist": True,
-        "socket_timeout": 45,
-        "sleep_interval_requests": 1,
-    }
-
-    for attempt in range(2):
-        try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(url, download=True)
-            break
-
-        except yt_dlp.utils.DownloadError as error:
-            error_text = str(error).lower()
-
-            is_timeout = "timed out" in error_text
-            is_empty_response = "empty media response" in error_text
-
-            if not (is_timeout or is_empty_response) or attempt == 1:
-                raise
-
-            print("Временная ошибка Instagram.")
-            print("Повторяем скачивание через 20 секунд...")
-            time.sleep(20)
-    
-    video_files = [
-        path for path in temp_dir.glob("reel.*")
-        if path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}
-    ]
-
-    if not video_files:
-        raise FileNotFoundError("Скачанное видео не найдено")
-
-    metadata = {
-        "id": info.get("id"),
-        "url": info.get("webpage_url") or url,
-        "title": info.get("title"),
-        "description": info.get("description"),
-        "uploader": info.get("uploader"),
-    }
-
-    return video_files[0], metadata
-
-
-def get_duration(video_path):
-    result = subprocess.check_output(
-        [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            str(video_path),
-        ],
-        text=True,
-        timeout=30,
-    )
-
-    duration = float(result.strip())
-
-    if not math.isfinite(duration) or duration <= 0:
-        raise ValueError("Некорректная длительность видео")
-
-    return duration
 
 
 def transcribe_audio(video_path, temp_dir):
@@ -182,6 +115,8 @@ def transcribe_audio(video_path, temp_dir):
 
 
 def analyze_reel(frames, timestamps, metadata, transcript, screen_text):
+    from ollama import chat, ResponseError
+
     description = metadata.get("description") or ""
 
     if len(frames) <= 6:
@@ -192,171 +127,7 @@ def analyze_reel(frames, timestamps, metadata, transcript, screen_text):
     messages = [
         {
             "role": "user",
-            "content": f"""
-Ты анализируешь Instagram Reels для приложения Alive.
-
-Задача — извлечь информацию, по которой
-пользователь сможет позже найти сохранённую идею.
-
-Описание автора:
-{description}
-
-Распознанная речь:
-{transcript}
-
-Текст, обнаруженный на экране (OCR):
-{screen_text}
-
-OCR может содержать ошибки распознавания.
-Используй его как дополнительный источник информации.
-Сверяй названия и детали с кадрами, когда возможно.
-Не добавляй неподтверждённые факты.
-
-Временные отметки кадров (в секундах):
-{timestamps}
-
-Проанализируй все предоставленные кадры вместе
-с описанием автора и распознанной речью.
-
-Верни:
-- title: короткое название идеи
-- category: основная категория
-- summary: содержание ролика
-- tags: ключевые слова для поиска
-- mentioned_items: конкретные объекты, важные
-  для основной идеи ролика и последующего поиска.
-
-  Включай:
-  - названия книг, фильмов, заведений, мест и брендов;
-  - товары и блюда, которым посвящён ролик;
-  - ингредиенты, если ролик содержит рецепт;
-  - другие конкретные объекты, непосредственно
-    связанные с основной идеей.
-
-  Не включай:
-  - случайные предметы на заднем плане;
-  - вспомогательный инвентарь, несущественный
-    для понимания идеи;
-  - повторяющиеся или синонимичные названия.
-
-  Каждый уникальный объект добавляй только один раз,
-  независимо от числа его появлений в видео.
-
-  Максимум 15 элементов.
-  Если значимых объектов нет, верни пустой массив [].
-
-- key_details: важные факты и инструкции
-- suggested_action: конкретное действие, которое
-  пользователь может совершить на основе видео.
-
-  Определяй действие исходя из основной идеи ролика,
-  даже если автор не формулирует его явно.
-
-  Примеры:
-  - Подборка ресторанов → посетить одно из заведений.
-  - Рецепт → приготовить блюдо.
-  - Подборка книг → прочитать одну из книг.
-  - Обзор товара → рассмотреть товар для покупки.
-  - Идея путешествия → посетить предложенное место.
-
-  Если видео содержит несколько идей, сформулируй
-  одно обобщающее действие.
-
-  Не придумывай конкретные условия или факты,
-  которых нет в видео.
-
-  Используй null только в исключительных случаях,
-  когда видео не содержит никакой применимой идеи.
-- search_text: связное текстовое описание
-  для последующего семантического поиска
-
-Обязательно сохраняй конкретные названия и детали.
-Если в речи есть ошибки распознавания, используй
-кадры для уточнения, когда это возможно.
-Не придумывай информацию.
-Если факта нет или он неразборчив, не добавляй его.
-Пиши на русском языке.
-
-Учитывай, что транскрипция может содержать
-слова фоновой музыки, а не речь автора.
-
-Если текст песни не несёт полезной информации
-о содержании ролика, игнорируй его.
-
-При извлечении информации:
-- Определяй основную идею сохранения.
-- Сохраняй конкретные названия, ингредиенты,
-  инструкции и другие полезные детали.
-- Не включай нерелевантную фоновую музыку.
-- Предлагай действие, которое пользователь
-  Alive может совершить с сохранённой идеей.
-
-
-Правила формирования search_text:
-
-- Напиши 2–3 естественных предложения.
-- Объясни основную идею видео.
-- Опиши, в каких ситуациях сохранёнка
-  может быть полезна пользователю.
-- Сохраняй важные характеристики,
-  влияющие на выбор: место, время,
-  бюджет, условия и другие ограничения,
-  если они известны.
-- Не перечисляй все теги, названия
-  и детали подряд.
-- Не повторяй title и summary дословно.
-- Не добавляй информацию, которой нет
-  в видео, и не придумывай характеристики.
-- Не используй общие фразы вроде
-  «полезное и интересное видео».
-- Пиши связным естественным русским языком.
-- Пиши от третьего лица в описательном стиле.
-- Не обращайся к пользователю напрямую.
-- Не используй повелительное наклонение
-  («сохраните», «попробуйте», «посетите»).
-- Описывай содержание видео и ситуации,
-  в которых эта идея может пригодиться.
-
-
-Ответ должен быть компактным и информативным:
-
-- title: максимум 10 слов.
-- category: одна основная категория.
-- summary: максимум 3 предложения.
-- tags: максимум 12 уникальных ключевых слов.
-- mentioned_items: максимум 15 уникальных
-  значимых объектов.
-- key_details: максимум 8 коротких пунктов.
-- suggested_action: одно конкретное действие.
-  Используй null, только если действие определить нельзя.
-- search_text: 2–3 естественных предложения.
-
-Правила формирования списков:
-
-1. Добавляй только элементы, непосредственно
-   связанные с основной идеей видео.
-2. Каждый элемент должен содержать новую информацию.
-3. Не повторяй элементы дословно или другими словами.
-4. Не добавляй элементы ради заполнения списка.
-5. Если больше полезной информации нет,
-   немедленно завершай массив.
-6. Не перечисляй все предметы, присутствующие
-   в кадре. Извлекай только значимые для идеи.
-7. Не превышай установленное количество элементов.
-
-Критически важно:
-
-- Не повторяй одинаковые фразы, предложения
-  или элементы массивов.
-- Если объект уже добавлен, не добавляй его повторно,
-  даже если он появляется в других кадрах.
-- Не продолжай генерацию списка после того,
-  как извлечена вся значимая информация.
-- Не придумывай дополнительные элементы.
-- Не добавляй объяснения вне JSON.
-- После заполнения всех полей закрой JSON
-  и немедленно заверши ответ.
-""",
+            "content": qwen_prompt(description, transcript, screen_text, timestamps),
             "images": [str(path) for path in frames],
         }
     ]
@@ -487,6 +258,30 @@ OCR может содержать ошибки распознавания.
     return analysis
 
 
+def extract_frames_adaptive(*args):
+    from backend.processing.adaptive_frames import extract_frames_adaptive as extract
+
+    return extract(*args)
+
+
+def _with_embedding(content, *, store, scope):
+    try:
+        model = selected_model()
+        if model != MODEL_NAME:
+            return complete_content(content, model=model, root=store.local_root, scope=scope)
+        analysis = content["analysis"]
+        vector = make_embedding(analysis["search_text"])
+    except SearchEmbeddingError as error:
+        raise VideoProcessingError(str(error)) from None
+    except Exception:
+        raise VideoProcessingError("Не удалось построить поисковый индекс. Повтори сохранение.") from None
+    completed = {**content, "analysis": {**analysis, "embedding": {"model": MODEL_NAME, "vector": vector}},
+                 "embedding_metadata": {**embedding_identity(MODEL_NAME, analysis),
+                                        "embedded_at": datetime.now(timezone.utc).isoformat()}}
+    completed.pop("embedding_pending", None)
+    return completed
+
+
 def _analyze_video(video_path, temp_dir, metadata):
     duration = get_duration(video_path)
     frames, timestamps, screen_text = extract_frames_adaptive(video_path, temp_dir, duration)
@@ -496,10 +291,12 @@ def _analyze_video(video_path, temp_dir, metadata):
     analysis = analyze_reel(frames, timestamps, metadata, transcript, screen_text)
     qwen_time = time.perf_counter() - start_time
     analysis_data = analysis.model_dump()
-    analysis_data["embedding"] = {
-        "model": MODEL_NAME,
-        "vector": make_embedding(analysis_data["search_text"]),
-    }
+    if selected_model() == MODEL_NAME:
+        analysis_data["embedding"] = {"model": MODEL_NAME, "vector": make_embedding(analysis_data["search_text"])}
+        vector_state = {"embedding_metadata": {**embedding_identity(MODEL_NAME, analysis_data),
+                                               "embedded_at": datetime.now(timezone.utc).isoformat()}}
+    else:
+        vector_state = {"embedding_pending": True}
 
     return {
         "original_title": metadata["title"],
@@ -518,24 +315,148 @@ def _analyze_video(video_path, temp_dir, metadata):
             "analyzed_at": datetime.now(timezone.utc).isoformat(),
         },
         "qwen_time_seconds": round(qwen_time, 2),
+        **vector_state,
     }
 
 
-def process_reel(url, *, user_id="legacy"):
+class VideoProcessingError(RuntimeError):
+    """A message safe to show to the person who submitted the video."""
+
+
+@contextmanager
+def temporary_video_directory():
+    directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    try:
+        yield Path(directory.name)
+    finally:
+        try:
+            directory.cleanup()
+            if Path(directory.name).exists():
+                logger.warning("Не удалось полностью очистить временные файлы видео")
+        except OSError:
+            logger.warning("Не удалось очистить временные файлы видео")
+
+
+def _analyzer():
+    load_dotenv(ENV_FILE)
+    provider = os.environ.get("ALIVE_VIDEO_ANALYZER", "gemini").strip().lower()
+    if provider not in {"gemini", "qwen"}:
+        raise VideoProcessingError("Некорректная конфигурация анализатора видео.")
+    return provider
+
+
+def _gemini_error(error):
+    reason = error.reason
+    if reason in {"quota_or_rate_limit", "local_minute_limit", "local_daily_limit"}:
+        return "Лимит Gemini исчерпан. Попробуй позже."
+    if reason in {"timeout", "file_processing_timeout", "unavailable"}:
+        return "Gemini временно недоступен. Попробуй сохранить видео позже."
+    if reason in {"invalid_credentials", "access_denied", "not_found"} and error.operation == "analysis":
+        return "Gemini недоступен для этого проекта."
+    if error.operation in {"upload", "file_status"}:
+        return "Не удалось передать файл в Gemini. Попробуй ещё раз."
+    return "Gemini не смог проанализировать видео. Попробуй ещё раз."
+
+
+def _analyze_with_gemini(video_path, metadata, store, download_seconds):
+    started = time.perf_counter()
+    try:
+        duration = get_duration(video_path, quiet=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise VideoProcessingError("Не удалось определить длительность видео.") from None
+    if duration > MAX_GEMINI_DURATION:
+        raise VideoProcessingError("Ролик длиннее 180 секунд. Отправь более короткое видео.")
+    mime = GEMINI_MIME.get(video_path.suffix.lower())
+    if not mime:
+        raise VideoProcessingError("Этот формат видео Gemini не поддерживает. Используй MP4.")
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise VideoProcessingError("Gemini не настроен: отсутствует API-ключ.")
+    counter = HttpCounter()
+    try:
+        client = create_client(api_key, 120, counter)
+    except Exception:
+        raise VideoProcessingError("Не удалось запустить клиент Gemini.") from None
+
+    quota = SharedGeminiQuota(store.local_root / ".gemini-quota.sqlite3")
+    analyzer = GeminiVideoAnalyzer(client, max_requests=2, retries=1, http_counter=counter, shared_quota=quota)
+    media_stats, inference_stats = CallStats(), CallStats()
+    settings = VideoSettings(DEFAULT_MODEL)
+    try:
+        with analyzer.media(video_path, video_path.stat().st_size, duration, mime, media_stats) as (media, transport):
+            result = analyzer.analyze(media, metadata["description"], duration, settings, inference_stats)
+    except ExperimentError as error:
+        logger.warning("Gemini: %s (%s)", error.reason, error.operation)
+        raise VideoProcessingError(_gemini_error(error)) from None
+    finally:
+        if any(error["operation"] == "delete" for error in media_stats.errors):
+            logger.warning("Gemini: не удалось удалить временный файл")
+        try:
+            client.close()
+        except Exception:
+            logger.warning("Gemini: ошибка закрытия клиента")
+    if result["validation"] != "valid":
+        raise VideoProcessingError("Gemini вернул неполный или некорректный анализ. Попробуй ещё раз.")
+    # The experiment may retain a file handle for cleanup diagnostics. Keep it out of saved metadata.
+    media_metrics = media_stats.as_dict()
+    media_metrics["errors"] = [
+        {key: value for key, value in error.items() if key != "file_name"} for error in media_stats.errors
+    ]
+    return {
+        "original_title": metadata["title"],
+        "description": metadata["description"],
+        "uploader": metadata["uploader"],
+        "duration_seconds": duration,
+        "analysis": result["analysis"],
+        "analysis_metadata": result["analysis_metadata"],
+        "embedding_pending": True,
+        "analysis_metrics": {
+            "mode": settings.mode, "fps": settings.fps, "resolution": settings.resolution,
+            "transport": transport, "download_seconds": download_seconds,
+            "total_seconds": time.perf_counter() - started + download_seconds,
+            "media_api": media_metrics, "inference_api": inference_stats.as_dict(),
+            **{key: result[key] for key in ("usage", "cost", "server_interaction_seconds", "tokens_per_video_second")},
+        },
+    }
+
+
+def _store_result(store, user_id, content_id, source, url, analyze, **metadata):
+    scope = "public" if source == "instagram" else f"user-{user_id}"
+
+    def finish_embedding(content):
+        return _with_embedding(content, store=store, scope=scope)
+
+    try:
+        return save_content(
+            store, user_id, content_id, source, url, analyze, complete_analysis=finish_embedding, **metadata,
+        )
+    except (OSError, RuntimeError) as error:
+        if isinstance(error, VideoProcessingError) or _analyzer() == "qwen":
+            raise
+        # HTTP errors and local filesystem errors should never expose signed URLs or secrets.
+        raise VideoProcessingError("Не удалось сохранить результат. Повтори сохранение позже.") from None
+
+
+def process_reel(url, *, user_id="legacy", store=None):
     content_id, canonical_url = instagram_identity(url)
+    store = store if store is not None else JsonStore.from_env()
 
     def analyze():
-        with tempfile.TemporaryDirectory() as directory:
-            temp_dir = Path(directory)
-            video_path, metadata = download_reel(canonical_url, temp_dir)
-            return {
-                **_analyze_video(video_path, temp_dir, metadata),
-                "canonical_url": canonical_url,
-            }
+        provider = _analyzer()
+        with temporary_video_directory() as temp_dir:
+            started = time.perf_counter()
+            if provider == "qwen":
+                video_path, metadata = download_reel(canonical_url, temp_dir)
+                result = _analyze_video(video_path, temp_dir, metadata)
+            else:
+                try:
+                    video_path, metadata = download_reel(canonical_url, temp_dir, logger=QuietDownloader())
+                except Exception:
+                    raise VideoProcessingError("Не удалось скачать Reels. Проверь ссылку или повтори позже.") from None
+                result = _analyze_with_gemini(video_path, metadata, store, time.perf_counter() - started)
+            return {**result, "canonical_url": canonical_url}
 
-    return save_content(
-        JsonStore.from_env(), user_id, content_id, "instagram", url.strip(), analyze,
-    )
+    return _store_result(store, user_id, content_id, "instagram", url.strip(), analyze)
 
 
 def find_telegram_save(file_unique_id, *, user_id):
@@ -543,9 +464,10 @@ def find_telegram_save(file_unique_id, *, user_id):
 
 
 def process_uploaded_video(
-    video_path, *, user_id, file_id=None, file_unique_id=None, caption="", media_type="video",
+    video_path, *, user_id, file_id=None, file_unique_id=None, caption="", media_type="video", store=None,
 ):
     source_path = Path(video_path)
+    store = store if store is not None else JsonStore.from_env()
     if file_unique_id:
         content_id = telegram_identity(file_unique_id)
     else:
@@ -553,19 +475,16 @@ def process_uploaded_video(
             content_id = "upload_" + hashlib.file_digest(video, "sha256").hexdigest()
 
     def analyze():
-        with tempfile.TemporaryDirectory() as directory:
-            temp_dir = Path(directory)
+        metadata = {"title": None, "description": caption, "uploader": "Telegram", "private": True}
+        if _analyzer() == "gemini":
+            return _analyze_with_gemini(source_path, metadata, store, 0)
+        with temporary_video_directory() as temp_dir:
             local_video = temp_dir / f"upload{source_path.suffix.lower() or '.mp4'}"
             shutil.copy2(source_path, local_video)
-            return _analyze_video(local_video, temp_dir, {
-                "title": None,
-                "description": caption,
-                "uploader": "Telegram",
-                "private": True,
-            })
+            return _analyze_video(local_video, temp_dir, metadata)
 
-    return save_content(
-        JsonStore.from_env(), user_id, content_id, "telegram", None, analyze,
+    return _store_result(
+        store, user_id, content_id, "telegram", None, analyze,
         telegram_file_id=file_id,
         telegram_file_unique_id=file_unique_id,
         telegram_media_type=media_type if file_id else None,
