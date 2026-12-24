@@ -166,6 +166,11 @@ def index():
     return send_from_directory(BASE_DIR / "frontend", "mini_app.html")
 
 
+@app.get("/health")
+def health():
+    return jsonify({"status": "ok"})
+
+
 @app.get("/api/session")
 @telegram_required
 def session(user):

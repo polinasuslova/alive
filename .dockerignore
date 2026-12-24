@@ -1,0 +1,25 @@
+# Only application sources and the API dependency manifest enter the context.
+**
+!Dockerfile
+!requirements-api.txt
+!backend/
+backend/**/*
+!backend/__init__.py
+!backend/processing/
+!backend/processing/*.py
+!backend/processing/gemini_pricing.json
+!backend/search/
+!backend/search/*.py
+backend/search/embedding_experiment.py
+!backend/storage/
+!backend/storage/*.py
+!frontend/
+frontend/**/*
+!frontend/__init__.py
+!frontend/mini_app.html
+!frontend/mini_app.py
+!frontend/telegram_bot.py
+!scripts/
+scripts/**/*
+!scripts/__init__.py
+!scripts/run_service.py

@@ -14,7 +14,7 @@ from backend.storage.saves import load_user_saves
 
 API_URL = "https://cloud-api.yandex.net/v1/disk"
 ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
-LOCAL_RESULTS_DIR = ENV_FILE.parent / "results"
+LOCAL_RESULTS_DIR = Path(os.environ.get("ALIVE_DATA_DIR") or ENV_FILE.parent / "results")
 
 
 def _token() -> str | None:
