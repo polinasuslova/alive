@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from functools import wraps
+from functools import lru_cache, wraps
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
@@ -30,7 +30,7 @@ from backend.storage.yandex_storage import JsonStore
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(BASE_DIR / ".env")
-app = Flask(__name__, static_folder=None)
+app = Flask(__name__, static_folder="static", static_url_path="/assets")
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 # Request URLs for bot delivery and presigned storage links are sensitive.
 logging.getLogger("urllib3.connectionpool").setLevel(logging.WARNING)
@@ -175,6 +175,32 @@ def health():
 @telegram_required
 def session(user):
     return jsonify({"user": user, "user_key": _user_key(user)})
+
+
+@lru_cache(maxsize=1)
+def _bot_chat_url(token):
+    response = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=4, allow_redirects=False)
+    if response.status_code != 200:
+        raise ValueError("Telegram did not provide bot details")
+    data = response.json()
+    result = data.get("result") if isinstance(data, dict) and data.get("ok") is True else None
+    username = result.get("username") if isinstance(result, dict) and result.get("is_bot") is True else None
+    if not isinstance(username, str) or not re.fullmatch(r"[a-zA-Z0-9_]{5,32}", username):
+        raise ValueError("Telegram returned an invalid bot username")
+    return f"https://t.me/{username}"
+
+
+@app.get("/api/bot-link")
+@telegram_required
+def bot_link(user):
+    try:
+        token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        if not token:
+            raise ValueError("Bot token is missing")
+        url = _bot_chat_url(token)
+    except (requests.RequestException, ValueError):
+        return jsonify({"error": "Не удалось открыть чат с ботом. Попробуй ещё раз."}), 503
+    return jsonify({"url": url})
 
 
 @app.post("/api/process")

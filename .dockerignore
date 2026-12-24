@@ -19,6 +19,13 @@ frontend/**/*
 !frontend/mini_app.html
 !frontend/mini_app.py
 !frontend/telegram_bot.py
+!frontend/static/
+!frontend/static/*.css
+!frontend/static/*.js
+!frontend/static/*.mjs
+!frontend/static/*.svg
+!frontend/static/*.woff2
+!frontend/static/*.txt
 !scripts/
 scripts/**/*
 !scripts/__init__.py

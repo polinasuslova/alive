@@ -19,6 +19,7 @@ RUN python -m pip install --no-cache-dir --no-compile -r requirements-api.txt
 
 COPY backend/ ./backend/
 COPY frontend/__init__.py frontend/mini_app.py frontend/mini_app.html frontend/telegram_bot.py ./frontend/
+COPY frontend/static/ ./frontend/static/
 COPY scripts/__init__.py scripts/run_service.py ./scripts/
 
 USER 10001:10001
