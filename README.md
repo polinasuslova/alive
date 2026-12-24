@@ -85,6 +85,7 @@ Mini App принимает ссылки на Instagram Reels, показыва�
 `0`.
 
 Для облачного запуска см. [инструкцию Railway](railway_deployment.md).
+По умолчанию ссылки Instagram скачиваются через yt-dlp. Для Soclip задайте `ALIVE_REELS_DOWNLOADER=soclip` и `SOCLIP_API_KEY` в окружении.
 
 ## Офлайн-проверка
 

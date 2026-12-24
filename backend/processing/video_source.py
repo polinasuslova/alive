@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import re
 import socket
 import subprocess
@@ -13,6 +14,8 @@ from urllib.error import HTTPError as UrllibHTTPError
 import yt_dlp
 from yt_dlp.networking.exceptions import HTTPError
 from yt_dlp.version import __version__ as YT_DLP_VERSION
+
+from backend.processing.soclip import download_soclip_reel
 
 
 # Extractor errors can embed response bodies, signed URLs and credentials.
@@ -183,6 +186,11 @@ def _log(event, run, attempt, stage, started, **details):
 
 
 def download_reel(url, temp_dir, *, logger=None):
+    provider = os.environ.get("ALIVE_REELS_DOWNLOADER", "ytdlp").strip().lower()
+    if provider == "soclip":
+        return download_soclip_reel(url, temp_dir)
+    if provider != "ytdlp":
+        raise ValueError("ALIVE_REELS_DOWNLOADER должен быть ytdlp или soclip")
     logger = logger if logger is not None else QuietDownloader()
     options = {
         "format": "b[ext=mp4]/b",
