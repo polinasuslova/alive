@@ -10,14 +10,17 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telegram import (
+    BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    MenuButtonCommands,
+    MenuButtonWebApp,
     ReplyKeyboardRemove,
     Update,
     WebAppInfo,
 )
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.constants import ChatType, ParseMode
+from telegram.error import TelegramError
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from backend.processing.process_reel import (
     VideoProcessingError, find_telegram_save, process_reel, process_uploaded_video, temporary_video_directory,
@@ -34,32 +37,54 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
-HELP = (
-    "Я Alive ✨\n\n"
-    "Сохраняю видео и ссылки на Instagram Reels и нахожу нужные идеи по смыслу.\n\n"
-    "Отправь видео сюда. В Mini App можно добавить ссылку или найти сохранёнку."
+WELCOME = (
+    "<b>Привет! Я Alive 💜</b>\n\n"
+    "Помогаю превращать сохранённые идеи в реальные действия.\n\n"
+    "Просто отправь мне ссылку на Reels или видео — я проанализирую его и добавлю в твою библиотеку.\n\n"
+    "В приложении ты сможешь находить идеи, подбирать их под настроение и отмечать реализованные."
 )
+OPEN_ALIVE = "Открыть Alive"
+RESTART_BOT = "Перезапустить бота"
+RESTART_CALLBACK = "alive:restart"
 
 
-def mini_app_keyboard() -> InlineKeyboardMarkup | None:
-    url = os.environ.get("MINI_APP_URL", "").strip()
-    if not url:
-        return None
+def mini_app_info() -> WebAppInfo:
+    return WebAppInfo(url=os.environ["MINI_APP_URL"].strip())
+
+
+def mini_app_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✨ Открыть Alive", web_app=WebAppInfo(url=url))]
+        [InlineKeyboardButton(OPEN_ALIVE, web_app=mini_app_info())],
+        [InlineKeyboardButton(RESTART_BOT, callback_data=RESTART_CALLBACK)],
     ])
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    cleanup = await update.message.reply_text(
-        "...",
-        reply_markup=ReplyKeyboardRemove(),
+    chat = update.effective_chat
+    if chat is None:
+        return
+    private = chat.type == ChatType.PRIVATE
+    if private:
+        # Telegram accepts one markup per message. Clear the old keyboard separately.
+        try:
+            cleanup = await context.bot.send_message(chat.id, "…", reply_markup=ReplyKeyboardRemove())
+            await cleanup.delete()
+        except TelegramError:
+            logger.debug("Не удалось убрать старую клавиатуру или техническое сообщение")
+    await context.bot.send_message(
+        chat.id, WELCOME, parse_mode=ParseMode.HTML, reply_markup=mini_app_keyboard() if private else None,
     )
-    try:
-        await cleanup.delete()
-    except Exception:
-        logger.debug("Не удалось удалить техническое сообщение")
-    await update.message.reply_text(HELP, reply_markup=mini_app_keyboard())
+
+
+async def restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    if update.effective_chat and update.effective_chat.type == ChatType.PRIVATE:
+        await start(update, context)
+
+
+def save_confirmation(result):
+    analysis = result["analysis"]
+    return f"Сохранено в библиотеку 💜\n\n{analysis['title']}\n{analysis['summary']}"[:4096]
 
 
 async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -93,7 +118,7 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 caption=message.caption or "",
                 media_type="video" if message.video else "document",
             )
-        await status.edit_text(f"{result['analysis']['title']}\n{result['analysis']['summary']}"[:4096])
+        await status.edit_text(save_confirmation(result))
     except Exception as error:
         logger.warning("Ошибка обработки Telegram-видео (%s)", type(error).__name__)
         error_text = str(error) if isinstance(error, VideoProcessingError) else "Не получилось обработать видео. Попробуй ещё раз."
@@ -110,40 +135,46 @@ async def handle_reel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status = await message.reply_text("Смотрю ролик и готовлю описание…")
     try:
         result = await asyncio.to_thread(process_reel, url, user_id=update.effective_user.id)
-        await status.edit_text(f"{result['analysis']['title']}\n{result['analysis']['summary']}"[:4096])
+        await status.edit_text(save_confirmation(result))
     except Exception as error:
         logger.warning("Ошибка обработки Reels (%s)", type(error).__name__)
         error_text = str(error) if isinstance(error, VideoProcessingError) else "Не получилось обработать ролик. Проверь ссылку и попробуй ещё раз."
         await status.edit_text(error_text)
 
 
-async def reset_menu_button(application: Application) -> None:
-    """Leave only the inline Mini App button under the welcome message."""
-    await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+async def configure_bot(application: Application) -> None:
+    await application.bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text=OPEN_ALIVE, web_app=mini_app_info()))
+    await application.bot.set_my_commands([BotCommand("start", RESTART_BOT)])
 
 
-def main():
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    if not token:
-        raise RuntimeError("Укажите TELEGRAM_BOT_TOKEN в .env")
-    if not os.environ.get("MINI_APP_URL"):
-        raise RuntimeError("Укажите MINI_APP_URL в .env")
-
+def build_application(token: str) -> Application:
     application = (
         Application.builder()
         .token(token)
-        .post_init(reset_menu_button)
+        .post_init(configure_bot)
         .build()
     )
+
     async def report_error(update: object, context: ContextTypes.DEFAULT_TYPE):
         logger.warning("Ошибка Telegram-бота (%s)", type(context.error).__name__)
 
     application.add_error_handler(report_error)
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", start))
+    application.add_handler(CallbackQueryHandler(restart, pattern=rf"\A{RESTART_CALLBACK}\Z"))
     private = filters.ChatType.PRIVATE
     application.add_handler(MessageHandler(private & (filters.VIDEO | filters.Document.VIDEO), handle_video))
     application.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, handle_reel))
+    return application
+
+
+def main():
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise RuntimeError("Укажите TELEGRAM_BOT_TOKEN в .env")
+    if not os.environ.get("MINI_APP_URL", "").strip():
+        raise RuntimeError("Укажите MINI_APP_URL в .env")
+    application = build_application(token)
     logger.info("Alive Telegram bot запущен")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
